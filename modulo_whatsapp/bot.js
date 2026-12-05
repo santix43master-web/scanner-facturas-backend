@@ -959,7 +959,10 @@ async function iniciarBot() {
   const origSend = sock.sendMessage.bind(sock);
   sock.sendMessage = (...args) => origSend(...args).then(r => { if (r?.key?.id) sentIds.add(r.key.id); return r; });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  // El cuerpo del manejador vive en una funcion aparte para poder envolverlo
+  // en try/catch: antes cualquier error inesperado mataba el handler y el
+  // bot dejaba de responder SIN avisar nada por WhatsApp.
+  async function manejarMensaje({ messages, type }) {
     const msg = messages[0];
     if (!msg.key || sentIds.has(msg.key.id) || type !== 'notify') return;
 
@@ -1179,6 +1182,26 @@ async function iniciarBot() {
       if (gpt?.respuesta) {
         await sock.sendMessage(jid, { text: gpt.respuesta });
         return;
+      }
+    }
+  }
+
+  // Todo error no controlado avisa por WhatsApp en vez de morir en silencio.
+  sock.ev.on('messages.upsert', async (payload) => {
+    try {
+      await manejarMensaje(payload);
+    } catch (err) {
+      const detalle = err && err.message ? err.message : String(err);
+      console.error('[BOT] ERROR no controlado:', (err && err.stack) || err);
+      try {
+        const jidError = payload?.messages?.[0]?.key?.remoteJid;
+        if (jidError) {
+          await sock.sendMessage(jidError, {
+            text: `⚠️ Se produjo un error y no pude terminar: ${detalle}`,
+          });
+        }
+      } catch (e2) {
+        console.error('[BOT] No se pudo avisar el error:', e2 && e2.message);
       }
     }
   });
