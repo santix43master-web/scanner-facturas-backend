@@ -761,17 +761,14 @@ async function iniciarBot() {
     const activo = usuarios[jid] && usuarios[jid].activo;
     const esperandoUser = usuarios[jid] && usuarios[jid].esperandoUsuario;
 
-    // Inactive: only respond to activation keywords
+    // Inactive: SOLO se activa con "hola bot" (regex exacta).
+    // Antes se consultaba a OpenAI con intent ACTIVATE y el modelo podia
+    // activar el bot por su cuenta ante cualquier frase ("buenas",
+    // "quiero usar el bot", ...). Ahora el unico camino es "hola bot".
     if (!activo && !esperandoUser) {
       if (/^hola bot\b/i.test(lower)) {
         usuarios[jid] = { esperandoUsuario: true };
         await sock.sendMessage(jid, { text: 'Che, decime tu usuario (sucursal) para activar el bot.' });
-        return;
-      }
-      const gpt = await interpretarGPT(texto, { estado: 'inactivo' }, jid);
-      if (gpt?.intent === 'ACTIVATE') {
-        usuarios[jid] = { esperandoUsuario: true };
-        await sock.sendMessage(jid, { text: gpt.respuesta || 'Decime tu usuario (sucursal) para activar el bot.' });
       }
       return;
     }
@@ -786,12 +783,17 @@ async function iniciarBot() {
       if (encontrada) {
         usuarios[jid] = { activo: true, sucursal: encontrada };
         const gpt = await interpretarGPT(texto, { estado: 'esperando_usuario', username: encontrada }, jid);
-        await sock.sendMessage(jid, { text: gpt?.respuesta || `Usuario ${encontrada} reconocido. Bot activado. Mandame la foto de la factura.` });
+        // El aviso de activacion es OBLIGATORIO: la respuesta de GPT va
+        // aparte, para que nunca pise el mensaje de confirmacion.
+        const avisoActivo = `✅ Bot activado — usuario: ${encontrada}. Mandame la foto de la factura.`;
+        await sock.sendMessage(jid, { text: gpt?.respuesta ? `${avisoActivo}\n\n${gpt.respuesta}` : avisoActivo });
       } else {
         const gpt = await interpretarGPT(texto, { estado: 'esperando_usuario' }, jid);
         if (gpt?.intent === 'SET_USERNAME' && gpt.username) {
           usuarios[jid] = { activo: true, sucursal: gpt.username };
-          await sock.sendMessage(jid, { text: gpt.respuesta || `Usuario ${gpt.username} reconocido. Bot activado.` });
+          // Mismo criterio: el aviso manda, GPT acompaña.
+          const avisoActivo = `✅ Bot activado — usuario: ${gpt.username}. Mandame la foto de la factura.`;
+          await sock.sendMessage(jid, { text: gpt.respuesta ? `${avisoActivo}\n\n${gpt.respuesta}` : avisoActivo });
         } else {
           await sock.sendMessage(jid, { text: gpt?.respuesta || 'Usuario no existe.' });
         }
@@ -802,7 +804,9 @@ async function iniciarBot() {
     if (activo && (/^(chau|gracias|adios?)\s*(bot)?$/.test(lower) || lower === 'terminamos')) {
       const gpt = await interpretarGPT(texto, { estado: 'activo' }, jid);
       delete usuarios[jid];
-      await sock.sendMessage(jid, { text: gpt?.respuesta || 'Bot desactivado.' });
+      // Aviso obligatorio tambien al apagarse (lo que diga GPT va aparte).
+      const avisoInactivo = '🛑 Bot desactivado. Para prenderlo de nuevo: "hola bot".';
+      await sock.sendMessage(jid, { text: gpt?.respuesta ? `${avisoInactivo}\n\n${gpt.respuesta}` : avisoInactivo });
       return;
     }
 
