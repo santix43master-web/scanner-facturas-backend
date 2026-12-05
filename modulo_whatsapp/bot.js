@@ -328,7 +328,7 @@ Contexto: ${JSON.stringify(contexto)}
 
 Respondé SOLO con un JSON sin markdown:
 {
-  "intent": "SET_USERNAME | SHOW_DETAIL | GET_JSON | GET_PDF | SEND_TO_SYSTEM | SEND_TO_LOCAL | STATS | DEACTIVATE | CHAT | ACTIVATE | GET_LINK | UNKNOWN",
+  "intent": "SET_USERNAME | SHOW_DETAIL | GET_JSON | GET_PDF | SEND_TO_SYSTEM | SEND_TO_LOCAL | GRABAR_ERP | STATS | DEACTIVATE | CHAT | ACTIVATE | GET_LINK | UNKNOWN",
   "respuesta": "tu respuesta en español, breve, natural, sin emojis",
   "username": "solo si intent SET_USERNAME"
 }
@@ -350,6 +350,7 @@ Reglas:
   "3", "pdf", "descargar pdf", "bajar pdf", "dame el pdf" → GET_PDF
   "4", "enviar", "sistema", "guardar", "mandar al sistema" → SEND_TO_SYSTEM
   "5", "carpeta", "compartida", "local", "enviar a carpeta" → SEND_TO_LOCAL
+  "6", "grabar", "erp", "base de datos", "bd", "grabar en la erp", "grabar en base de datos" → GRABAR_ERP
 - "chau bot", "gracias", "adios", "terminamos" → DEACTIVATE
 - "link", "pagina", "dashboard", "web", "url", "pagina web", "donde veo", "como entro", "quiero ver la pagina", "abrir dashboard" → GET_LINK, responded: "Claro, el dashboard está en https://whatsapp-facturas-bot.onrender.com . Guardate el link."
 - Consultas de estadisticas: "cuanto gaste", "estadisticas", "historial", "facturas de", "mostrame facturas", "total del mes", "promedio", "cuanto tengo guardado" → STATS
@@ -426,6 +427,7 @@ function formatearResultado(datos) {
   texto += `3 - Bajar PDF\n`;
   texto += `4 - Enviar al sistema\n`;
   texto += `5 - Enviar a carpeta compartida\n`;
+  texto += `6 - Grabar en la ERP\n`;
   texto += `\nMandame el número nomas.`;
   return texto;
 }
@@ -579,6 +581,223 @@ async function enviarALocal(datos) {
     body: JSON.stringify({ ...datos, sucursal: 'WhatsApp', fechaEnvio: new Date().toISOString() }),
   });
   return res.ok;
+}
+
+// ─────────────────────────────────────────────────────────────────
+// OPCIÓN 6 — Grabar en la ERP (api.r21system.com)
+//
+// Replica paso a paso lo que hace la app Flutter:
+//   erp_app/lib/screens/factura_proveedor_screen.dart
+//     ① _construirPayloadResolverDesdeJson  (L104)  → POST /api/facturas/resolver-json
+//     ② _mapearRespuestaResuelta            (L147)
+//     ③ guardarFacturaEnBd                  (L349)  → POST /api/facturas/
+//   erp_app/lib/screens/factura_proveedor_model.dart  (defaults de fromJson)
+//
+// Se hace en 2 pasos porque el endpoint "resolver-json" SOLO resuelve los
+// códigos (cod_proveedor, cod_empresa, cod_grupo_bien_servicio...), no graba.
+// ─────────────────────────────────────────────────────────────────
+const ERP_URL = process.env.ERP_URL || 'https://api.r21system.com';
+
+// ① Payload de /api/facturas/resolver-json (mismos nombres de campo que la app)
+function construirPayloadResolver(datos) {
+  const rawItems = Array.isArray(datos && datos.items) ? datos.items : [];
+  const items = rawItems.map((it) => {
+    const cant = it.cantidad ?? it.cantidad_compra ?? 1;
+    const pUnit = it.precio_unitario ?? it.precio_unitario_compra ?? 0;
+    const cantN = Number(cant);
+    const pUnitN = Number(pUnit);
+    const sub = (it.subtotal !== undefined && it.subtotal !== null)
+      ? it.subtotal
+      : (isFinite(cantN) && isFinite(pUnitN) ? cantN * pUnitN : 0);
+    const barraBruta = it.codigo_barra ?? it.codigo_barras;
+    const barra = barraBruta !== undefined && barraBruta !== null ? String(barraBruta).trim() : '';
+    return {
+      codigo: it.codigo !== undefined && it.codigo !== null ? String(it.codigo) : null,
+      descripcion: String(it.descripcion ?? it.desc_compra ?? ''),
+      cantidad: cant,
+      subtotal: sub,
+      precio_compra_real: it.precio_compra_real ?? sub,
+      codigo_barras: barra || null,
+      codigo_barra: barra || null,
+      precio_unitario: pUnit,
+    };
+  });
+
+  return {
+    numeroFactura: String((datos && (datos.numeroFactura ?? datos.nro_factura)) ?? ''),
+    fechaEmision: String((datos && (datos.fechaEmision ?? datos.fecha_factura)) ?? ''),
+    nombreVendedor: datos && datos.nombreVendedor != null ? String(datos.nombreVendedor) : null,
+    rucVendedor: String((datos && datos.rucVendedor) ?? ''),
+    rucComprador: datos && datos.rucComprador != null ? String(datos.rucComprador) : null,
+    timbrado: String((datos && (datos.timbrado ?? datos.nro_timbrado)) ?? ''),
+    totalGeneral: (datos && (datos.totalGeneral ?? datos.total_factura)) ?? 0,
+    exenta: (datos && datos.exenta) ?? 0,
+    gravada5: (datos && datos.gravada5) ?? 0,
+    gravada10: (datos && datos.gravada10) ?? 0,
+    sucursal: datos && datos.sucursal != null ? String(datos.sucursal) : null,
+    items,
+  };
+}
+
+// ② Arma el JSON final que va a /api/facturas/ (toJson() + defaults de fromJson)
+function construirGuardado(resuelta, payload) {
+  const fecha = String(resuelta.fecha_factura ?? payload.fechaEmision ?? '');
+  const anioMatch = fecha.match(/(\d{4})/);
+  const anho = resuelta.anho ?? (anioMatch ? Number(anioMatch[1]) : new Date().getFullYear());
+  const total = resuelta.total_factura ?? payload.totalGeneral ?? 0;
+  const monto = resuelta.monto_factura ?? total;
+
+  const resItems = Array.isArray(resuelta.items) ? resuelta.items : [];
+  const origItems = Array.isArray(payload.items) ? payload.items : [];
+  const num = (v, d) => (v === undefined || v === null ? d : Number(v));
+
+  const detalles = resItems.map((it, i) => {
+    const orig = origItems[i] || {};
+    const barraBruta = it.codigo_barra ?? it.codigo_barras ?? orig.codigo_barra ?? orig.codigo_barras;
+    const barra = barraBruta !== undefined && barraBruta !== null ? String(barraBruta).trim() : '';
+    return {
+      cod_proveedor: num(resuelta.cod_proveedor, 0),
+      cod_tipo_factura: num(resuelta.cod_tipo_factura, 1),
+      nro_factura: String(resuelta.nro_factura ?? payload.numeroFactura ?? ''),
+      cod_empresa: num(resuelta.cod_empresa, 1),
+      anho,
+      nro_secuencia: num(it.nro_secuencia, i + 1),
+      cod_grupo_bien_servicio: it.cod_grupo_bien_servicio ?? null,
+      cod_bien_servicio: it.cod_bien_servicio ?? null,
+      desc_compra: String(it.desc_compra ?? it.desc_bien_servicio_bd ?? orig.descripcion ?? ''),
+      cantidad_compra: num(it.cantidad_compra ?? orig.cantidad, 0),
+      cod_unidad_compra: num(it.cod_unidad_compra, 1),
+      precio_unitario_compra: num(it.precio_unitario_compra ?? orig.precio_unitario, 0),
+      total_compra_gravada: num(it.total_compra_gravada, 0),
+      total_compra_exenta: num(it.total_compra_exenta, 0),
+      cod_iva: num(it.cod_iva, 10),
+      monto_iva_compra: num(it.monto_iva_compra, 0),
+      precion_unit_bonificacion: num(it.precion_unit_bonificacion, 0),
+      porc_descuento_detalle: num(it.porc_descuento_detalle, 0),
+      precio_compra_real: num(it.precio_compra_real ?? orig.precio_compra_real ?? orig.subtotal, 0),
+      cod_interno_proveedor: it.cod_interno_proveedor ?? orig.codigo ?? null,
+      codigo_barra: barra || null,
+      cod_agencia_stock: num(it.cod_agencia_stock, 1),
+      cod_deposito_stock: num(it.cod_deposito_stock, 1),
+    };
+  });
+
+  const nombreVend = String(resuelta.nombre_vendedor ?? payload.nombreVendedor ?? '');
+  const sucursal = String(payload.sucursal ?? '');
+  const descFactura = [nombreVend, sucursal].filter((s) => s.trim().length > 0).join(' - ');
+
+  return {
+    cod_proveedor: num(resuelta.cod_proveedor, 0),
+    cod_tipo_factura: num(resuelta.cod_tipo_factura, 1),
+    nro_factura: String(resuelta.nro_factura ?? payload.numeroFactura ?? ''),
+    cod_empresa: num(resuelta.cod_empresa, 1),
+    anho,
+    cod_centro_gasto: null,
+    desc_factura: descFactura || null,
+    fecha_factura: fecha,
+    cod_moneda: 1,
+    monto_factura: monto,
+    // El modelo de la app manda 0: _mapearRespuestaResuelta no genera
+    // total_iva_compra y fromJson cae en su default.
+    total_iva_compra: 0,
+    monto_descuento: 0,
+    total_factura: total,
+    cod_agencia_emisora: 1,
+    cod_division: 1,
+    cod_usuario: 18,
+    condicion_venta: 'C',
+    comentario_factura: `WhatsApp${sucursal ? ' - ' + sucursal : ''}`,
+    nro_deposito: 1,
+    tipo_gasto: '1',
+    fecha_carga: '',
+    anulado: 'N',
+    cod_agencia_stock: 1,
+    impreso: 'N',
+    cod_empleado_responsable: 279,
+    hora_carga: '',
+    nro_timbrado: String(resuelta.nro_timbrado ?? payload.timbrado ?? ''),
+    detalles,
+  };
+}
+
+// ③ Orquesta: resolver → validar → grabar
+async function enviarAErp(datos) {
+  const payloadResolver = construirPayloadResolver(datos);
+
+  if (!payloadResolver.numeroFactura || payloadResolver.numeroFactura === 'undefined') {
+    return { ok: false, msg: 'No tengo el número de factura, no puedo grabar.' };
+  }
+
+  // PASO 1 — resolver códigos
+  let r1;
+  try {
+    r1 = await fetch(`${ERP_URL}/api/facturas/resolver-json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payloadResolver),
+    });
+  } catch (e) {
+    return { ok: false, msg: `No pude conectar con la ERP: ${e.message}` };
+  }
+
+  const texto1 = await r1.text();
+  let resuelta;
+  try {
+    resuelta = JSON.parse(texto1);
+  } catch {
+    return { ok: false, msg: `La ERP respondio algo raro (HTTP ${r1.status}).` };
+  }
+  if (!r1.ok) {
+    const detalle = (resuelta && resuelta.detail) ? JSON.stringify(resuelta.detail) : texto1.slice(0, 300);
+    return { ok: false, msg: `La ERP rechazo la factura (HTTP ${r1.status}): ${detalle}` };
+  }
+
+  // PASO 2 — misma validacion que guardaFacturaEnBd (L353)
+  const codProv = Number((resuelta && resuelta.cod_proveedor) || 0);
+  if (codProv <= 0 || (resuelta && resuelta.proveedor_encontrado === false)) {
+    return {
+      ok: false,
+      msg: 'No encontre ese proveedor en la ERP (codigo 0). Fijate el RUC del vendedor y carga el proveedor antes de grabar.',
+    };
+  }
+
+  // Aviso informativo si algun articulo no esta en la BD de la ERP
+  const resItems = Array.isArray(resuelta.items) ? resuelta.items : [];
+  const sinResolver = resItems.filter(
+    (it) => it.cod_grupo_bien_servicio === null || it.cod_grupo_bien_servicio === undefined
+        || it.cod_bien_servicio === null || it.cod_bien_servicio === undefined,
+  );
+
+  // PASO 3 — grabar
+  const payloadFinal = construirGuardado(resuelta, payloadResolver);
+  let r2;
+  try {
+    r2 = await fetch(`${ERP_URL}/api/facturas/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payloadFinal),
+    });
+  } catch (e) {
+    return { ok: false, msg: `Fallo al grabar en la ERP: ${e.message}` };
+  }
+
+  const texto2 = await r2.text();
+  if (!r2.ok && r2.status !== 201) {
+    let detalle = texto2.slice(0, 300);
+    try {
+      const d = JSON.parse(texto2);
+      if (d.detail) detalle = JSON.stringify(d.detail);
+    } catch {}
+    return { ok: false, msg: `La ERP no grabo (HTTP ${r2.status}): ${detalle}` };
+  }
+
+  const aviso = sinResolver.length > 0
+    ? `\nAviso: ${sinResolver.length} articulo(s) no estan en tu BD de la ERP.`
+    : '';
+  return {
+    ok: true,
+    msg: `Grabado en la ERP — Factura ${payloadFinal.nro_factura} | Proveedor ${payloadFinal.cod_proveedor} (${resuelta.nom_proveedor || 'ok'}) | ${payloadFinal.detalles.length} articulo(s) | ${Number(payloadFinal.total_factura).toLocaleString()} Gs${aviso}`,
+  };
 }
 
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
@@ -813,7 +1032,7 @@ async function iniciarBot() {
     // Re-activate options for any natural request when datos exist but pendiente is off
     if (usuarios[jid] && usuarios[jid].datos && !usuarios[jid].pendiente && texto) {
       const gpt = await interpretarGPT(texto, { estado: 'activo_con_datos', tieneDatos: true }, jid);
-      if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL'].includes(gpt.intent)) {
+      if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL','GRABAR_ERP'].includes(gpt.intent)) {
         usuarios[jid].pendiente = true;
       }
     }
@@ -859,15 +1078,15 @@ async function iniciarBot() {
       let opcion = parseInt(texto);
       let gptResponse = null;
 
-      if (!/^[1-5]$/.test(texto)) {
+      if (!/^[1-6]$/.test(texto)) {
         const gpt = await interpretarGPT(texto, { estado: 'opciones', tieneDatos: true }, jid);
-        if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL'].includes(gpt.intent)) {
-          opcion = { SHOW_DETAIL: 1, GET_JSON: 2, GET_PDF: 3, SEND_TO_SYSTEM: 4, SEND_TO_LOCAL: 5 }[gpt.intent];
+        if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL','GRABAR_ERP'].includes(gpt.intent)) {
+          opcion = { SHOW_DETAIL: 1, GET_JSON: 2, GET_PDF: 3, SEND_TO_SYSTEM: 4, SEND_TO_LOCAL: 5, GRABAR_ERP: 6 }[gpt.intent];
           gptResponse = gpt.respuesta;
         }
       }
 
-      if (!opcion || opcion < 1 || opcion > 5) return;
+      if (!opcion || opcion < 1 || opcion > 6) return;
 
       if (!gptResponse) await sock.sendMessage(jid, { text: 'Dame un segundo...' });
 
@@ -908,6 +1127,21 @@ async function iniciarBot() {
               await sock.sendMessage(jid, { text: 'Ojo, algunos precios cambiaron respecto a facturas anteriores:\n' + alertas5.join('\n') });
             }
             break;
+          case 6: {
+            await sock.sendMessage(jid, { text: 'Yendo a la ERP, dame un segundo...' });
+            let resErp;
+            try {
+              resErp = await enviarAErp(datos);
+            } catch (e) {
+              resErp = { ok: false, msg: `Se rompio algo: ${e.message}` };
+            }
+            await sock.sendMessage(jid, {
+              text: `${resErp.ok ? '✅' : '❌'} ${resErp.msg}\n\n${gptResponse || ''}`.trim(),
+            });
+            // Si fallo, dejamos la factura pendiente para poder reintentar con "6".
+            if (resErp.ok) delete usuarios[jid].pendiente;
+            break;
+          }
         }
       } catch (e) {
         await sock.sendMessage(jid, { text: `Upa, error: ${e.message}` });
