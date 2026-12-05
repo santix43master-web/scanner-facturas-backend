@@ -1,5 +1,5 @@
 const http = require('http');
-const { default: makeWASocket, useMultiFileAuthState, downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, downloadContentFromMessage, fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
 const fetch = require('node-fetch');
 const fs = require('fs');
 const path = require('path');
@@ -946,6 +946,32 @@ async function guardarAuthRemoto() {
   }
 }
 
+// ─── Versión de WhatsApp Web ──────────────────────────────────────────────
+// Baileys 7.0.0-rc13 mandaba [2,3000,1035194821] y WhatsApp lo rechazaba con
+// status 405 "Connection Failure": el socket se caía ANTES de emitir el QR y
+// entraba en un loop de reconexión infinito (Baileys issue #2731).
+// Por eso se pide la versión en vivo a web.whatsapp.com, y si eso falla se
+// usa un fallback conocido bueno.
+const WA_VERSION_FALLBACK = [2, 3000, 1044015310];
+
+async function resolverVersionWA() {
+  if (process.env.WA_VERSION) {
+    const partes = process.env.WA_VERSION.split('.').map(Number);
+    if (partes.length === 3 && partes.every((n) => Number.isFinite(n))) {
+      console.log(`WA version desde WA_VERSION: [${partes.join(',')}]`);
+      return partes;
+    }
+  }
+  try {
+    const { version, isLatest } = await fetchLatestWaWebVersion();
+    console.log(`WA version en vivo: [${version.join(',')}] (latest: ${isLatest})`);
+    return version;
+  } catch (e) {
+    console.log(`No se pudo pedir la version de WA (${e.message}). Usando fallback [${WA_VERSION_FALLBACK.join(',')}]`);
+    return WA_VERSION_FALLBACK;
+  }
+}
+
 async function obtenerEstadisticas() {
   const res = await fetch(`${BACKEND_URL}/listar/WhatsApp`);
   const { archivos = [] } = await res.json();
@@ -1022,6 +1048,7 @@ async function iniciarBot() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const sock = makeWASocket({
     auth: state,
+    version: await resolverVersionWA(),
     printQRInTerminal: false,
     syncFullHistory: false,
     markOnlineOnConnect: false,
