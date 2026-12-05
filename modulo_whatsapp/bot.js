@@ -328,7 +328,7 @@ Contexto: ${JSON.stringify(contexto)}
 
 Respondé SOLO con un JSON sin markdown:
 {
-  "intent": "SET_USERNAME | SHOW_DETAIL | GET_JSON | GET_PDF | SEND_TO_SYSTEM | SEND_TO_LOCAL | GRABAR_ERP | STATS | DEACTIVATE | CHAT | ACTIVATE | GET_LINK | UNKNOWN",
+  "intent": "SET_USERNAME | SHOW_DETAIL | GET_JSON | GET_PDF | SEND_TO_SYSTEM | SEND_TO_LOCAL | GRABAR_ERP | EDITAR_ITEM | STATS | DEACTIVATE | CHAT | ACTIVATE | GET_LINK | UNKNOWN",
   "respuesta": "tu respuesta en español, breve, natural, sin emojis",
   "username": "solo si intent SET_USERNAME"
 }
@@ -351,6 +351,8 @@ Reglas:
   "4", "enviar", "sistema", "guardar", "mandar al sistema" → SEND_TO_SYSTEM
   "5", "carpeta", "compartida", "local", "enviar a carpeta" → SEND_TO_LOCAL
   "6", "grabar", "erp", "base de datos", "bd", "grabar en la erp", "grabar en base de datos" → GRABAR_ERP
+  "7", "editar", "corregir", "modificar", "cambiar cantidad", "cambiar total", "arreglar" → EDITAR_ITEM
+  Si te escriben algo como "2 cantidad 5" o "3 total 25000" (un numero seguido de cantidad o total) → EDITAR_ITEM
 - "chau bot", "gracias", "adios", "terminamos" → DEACTIVATE
 - "link", "pagina", "dashboard", "web", "url", "pagina web", "donde veo", "como entro", "quiero ver la pagina", "abrir dashboard" → GET_LINK, responded: "Claro, el dashboard está en https://whatsapp-facturas-bot.onrender.com . Guardate el link."
 - Consultas de estadisticas: "cuanto gaste", "estadisticas", "historial", "facturas de", "mostrame facturas", "total del mes", "promedio", "cuanto tengo guardado" → STATS
@@ -428,6 +430,7 @@ function formatearResultado(datos) {
   texto += `4 - Enviar al sistema\n`;
   texto += `5 - Enviar a carpeta compartida\n`;
   texto += `6 - Grabar en la ERP\n`;
+  texto += `7 - Editar cantidades / totales\n`;
   texto += `\nMandame el número nomas.`;
   return texto;
 }
@@ -448,6 +451,77 @@ function formatearDetalle(datos) {
   });
   texto += `\nTotal: ${Number(datos.totalGeneral || 0).toLocaleString()} Gs`;
   return texto;
+}
+
+// ─── OPCIÓN 7 — editar cantidad / total por ítem (antes de grabar en la BD) ───
+
+// Suma los subtotales y acomoda el desglose de IVA para que no se desincronice.
+function recalcularTotales(datos) {
+  const items = Array.isArray(datos.items) ? datos.items : [];
+  const nuevaTotal = items.reduce((s, it) => s + Number(it.subtotal || 0), 0);
+  const viejaTotal = Number(datos.totalGeneral || 0);
+  const delta = nuevaTotal - viejaTotal;
+  datos.totalGeneral = nuevaTotal;
+  if (delta !== 0) {
+    if (Number(datos.gravada10 || 0) !== 0) datos.gravada10 = Number(datos.gravada10) + delta;
+    else if (Number(datos.gravada5 || 0) !== 0) datos.gravada5 = Number(datos.gravada5) + delta;
+    else if (Number(datos.exenta || 0) !== 0) datos.exenta = Number(datos.exenta) + delta;
+  }
+  return datos;
+}
+
+function formatearAyudaEdicion(datos) {
+  const items = Array.isArray(datos.items) ? datos.items : [];
+  let t = '✏️ Editar cantidades y totales (hacelo ANTES de grabar con el 6):\n\n';
+  items.forEach((it, i) => {
+    t += `${i + 1}. ${String(it.descripcion || '?').slice(0, 38)}\n`;
+    t += `     ${it.cantidad || 1} x ${Number(it.precio_unitario || 0).toLocaleString()} = ${Number(it.subtotal || 0).toLocaleString()} Gs\n`;
+  });
+  t += `\nTotal: ${Number(datos.totalGeneral || 0).toLocaleString()} Gs\n\n`;
+  t += 'Mandame la corrección así:\n';
+  t += '  2 cantidad 5         → el ítem 2 pasa a 5 unidades\n';
+  t += '  3 total 25000        → el ítem 3 queda en 25.000 Gs\n';
+  t += '  editar 2 cantidad 5  (igual, con la palabra)\n';
+  t += '\nCuando termines escribí "listo" y volvés al menú.';
+  return t;
+}
+
+function editarItem(datos, numItem, campo, valor) {
+  const items = Array.isArray(datos.items) ? datos.items : [];
+  const idx = Number(numItem) - 1;
+  if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
+    return { ok: false, msg: `No tengo el ítem ${numItem}. Hay ${items.length} (del 1 al ${items.length}).` };
+  }
+  const it = items[idx];
+  const limpio = String(valor).replace(/\./g, '').replace(',', '.');
+  const n = Number(limpio);
+  if (!isFinite(n) || n <= 0) {
+    return { ok: false, msg: `"${valor}" no es un número válido. Ej: 2 cantidad 5  |  2 total 25000` };
+  }
+
+  const viejaCant = Number(it.cantidad || 0);
+  const viejoSub = Number(it.subtotal || 0);
+  let resumen;
+
+  if (campo === 'cantidad') {
+    it.cantidad = n;
+    const pUnit = Number(it.precio_unitario || 0);
+    // Si el precio unitario es 0 no se puede recalcular: se conserva el subtotal.
+    it.subtotal = pUnit > 0 ? pUnit * n : viejoSub;
+    it.precio_compra_real = it.subtotal;
+    resumen = `cantidad ${viejaCant} → ${n}\n   ${n} x ${Number(it.precio_unitario || 0).toLocaleString()} = ${Number(it.subtotal || 0).toLocaleString()} Gs`;
+  } else {
+    it.subtotal = n;
+    it.precio_compra_real = n;
+    if (viejaCant > 0) it.precio_unitario = n / viejaCant;
+    resumen = `total ${viejoSub.toLocaleString()} → ${n.toLocaleString()} Gs\n   ${viejaCant} x ${Number(it.precio_unitario || 0).toLocaleString()} = ${n.toLocaleString()} Gs`;
+  }
+
+  recalcularTotales(datos);
+  return {
+    ok: true,
+    msg: `✅ Ítem ${numItem} (${String(it.descripcion || '?').slice(0, 32)}):\n   ${resumen}\n\nTotal factura: ${Number(datos.totalGeneral || 0).toLocaleString()} Gs`,
+  };
 }
 
 function generarPDFBuffer(datos) {
@@ -1035,7 +1109,7 @@ async function iniciarBot() {
     // Re-activate options for any natural request when datos exist but pendiente is off
     if (usuarios[jid] && usuarios[jid].datos && !usuarios[jid].pendiente && texto) {
       const gpt = await interpretarGPT(texto, { estado: 'activo_con_datos', tieneDatos: true }, jid);
-      if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL','GRABAR_ERP'].includes(gpt.intent)) {
+      if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL','GRABAR_ERP','EDITAR_ITEM'].includes(gpt.intent)) {
         usuarios[jid].pendiente = true;
       }
     }
@@ -1078,18 +1152,33 @@ async function iniciarBot() {
     // Options: handle both numbers and natural language
     if (usuarios[jid] && usuarios[jid].pendiente && texto) {
       const datos = usuarios[jid].datos;
+
+      // ── Edición de ítems (opción 7) ──
+      // Se intercepta ANTES de parseInt: "2 cantidad 5" parseInt lo leería
+      // como la opción 2 y mandaría a bajar el JSON por error.
+      const mEdicion = texto.match(/^\s*(?:editar\s+)?(\d+)\s*(cantidad|cant|total|precio|pu)\s*([\d.,]+)\s*[gs]*$/i);
+      if (mEdicion) {
+        const resEdicion = editarItem(datos, mEdicion[1], mEdicion[2], mEdicion[3]);
+        await sock.sendMessage(jid, { text: resEdicion.msg });
+        return;
+      }
+      if (/^\s*(listo|listoo|ok|termine|terminado|volver|menu)\s*$/i.test(texto)) {
+        await sock.sendMessage(jid, { text: formatearResultado(datos) });
+        return;
+      }
+
       let opcion = parseInt(texto);
       let gptResponse = null;
 
-      if (!/^[1-6]$/.test(texto)) {
+      if (!/^[1-7]$/.test(texto)) {
         const gpt = await interpretarGPT(texto, { estado: 'opciones', tieneDatos: true }, jid);
-        if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL','GRABAR_ERP'].includes(gpt.intent)) {
-          opcion = { SHOW_DETAIL: 1, GET_JSON: 2, GET_PDF: 3, SEND_TO_SYSTEM: 4, SEND_TO_LOCAL: 5, GRABAR_ERP: 6 }[gpt.intent];
+        if (gpt && ['SHOW_DETAIL','GET_JSON','GET_PDF','SEND_TO_SYSTEM','SEND_TO_LOCAL','GRABAR_ERP','EDITAR_ITEM'].includes(gpt.intent)) {
+          opcion = { SHOW_DETAIL: 1, GET_JSON: 2, GET_PDF: 3, SEND_TO_SYSTEM: 4, SEND_TO_LOCAL: 5, GRABAR_ERP: 6, EDITAR_ITEM: 7 }[gpt.intent];
           gptResponse = gpt.respuesta;
         }
       }
 
-      if (!opcion || opcion < 1 || opcion > 6) return;
+      if (!opcion || opcion < 1 || opcion > 7) return;
 
       if (!gptResponse) await sock.sendMessage(jid, { text: 'Dame un segundo...' });
 
@@ -1145,6 +1234,10 @@ async function iniciarBot() {
             if (resErp.ok) delete usuarios[jid].pendiente;
             break;
           }
+          case 7:
+            await sock.sendMessage(jid, { text: formatearAyudaEdicion(datos) });
+            usuarios[jid].editando = true;
+            break;
         }
       } catch (e) {
         await sock.sendMessage(jid, { text: `Upa, error: ${e.message}` });
