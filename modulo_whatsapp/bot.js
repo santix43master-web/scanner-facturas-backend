@@ -745,6 +745,11 @@ async function iniciarBot() {
     if (!msg.key || sentIds.has(msg.key.id) || type !== 'notify') return;
 
     const jid = msg.key.remoteJid;
+    // caption/texto se declaran ANTES de usarlos: referenciarlos arriba
+    // provoca ReferenceError (TDZ) y el handler moría sin responder nunca.
+    const caption = msg.message?.imageMessage?.caption || '';
+    const texto = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || caption || '').trim();
+    const lower = texto.toLowerCase();
     console.log(`[MSG] JID: ${jid} | De: ${msg.pushName || '?'} | Texto: ${(texto || '').slice(0, 50)}`);
     if (jid.endsWith('@g.us')) {
       try {
@@ -752,9 +757,6 @@ async function iniciarBot() {
         console.log(`[GRUPO] Nombre: ${metadata.subject} | JID: ${jid}`);
       } catch {}
     }
-    const caption = msg.message?.imageMessage?.caption || '';
-    const texto = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || caption || '').trim();
-    const lower = texto.toLowerCase();
 
     const activo = usuarios[jid] && usuarios[jid].activo;
     const esperandoUser = usuarios[jid] && usuarios[jid].esperandoUsuario;
