@@ -2,7 +2,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const HISTORIAL_KEY = '@facturas_r21';
 const FULL_DATA_KEY = '@facturas_r21_full';
-const PASSWORD = 'r21scann_2026';
+// Contraseña para borrar (configurable con EXPO_PUBLIC_PASSWORD)
+const PASSWORD = process.env.EXPO_PUBLIC_PASSWORD || 'r21scann_2026';
 
 export async function cargarHistorial() {
   try {
