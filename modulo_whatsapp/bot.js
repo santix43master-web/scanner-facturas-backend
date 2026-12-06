@@ -879,39 +879,59 @@ const SUPABASE_KEY = process.env.SUPABASE_KEY || '';
 const SUPABASE_TABLE = 'auth';
 
 async function supabaseGuardar(data) {
-  if (!SUPABASE_URL || !SUPABASE_KEY) {
-    // fallback: guardar en el backend
+  // Supabase primero (si vuelve a funcionar, se usa). Si falla, NO se corta:
+  // hay que caer en el backend o el auth nunca se guarda y hay que escanear
+  // el QR de nuevo en cada reinicio.
+  if (SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`, {
+        method: 'POST',
+        headers: {
+          'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({ id: 1, data }),
+      });
+      if (res.ok) return true;
+    } catch (e) {
+      console.log('Supabase no disponible, guardo en el backend:', e.message);
+    }
+  }
+  // fallback: guardar en el backend
+  try {
     const res = await fetch(`${BACKEND_URL}/auth-guardar`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ auth: data }),
     });
     return res.ok;
+  } catch (e) {
+    console.log('No se pudo guardar el auth en el backend:', e.message);
+    return false;
   }
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`, {
-    method: 'POST',
-    headers: {
-      'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`,
-      'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates',
-    },
-    body: JSON.stringify({ id: 1, data }),
-  });
-  return res.ok;
 }
 
 async function supabaseCargar() {
   if (SUPABASE_URL && SUPABASE_KEY) {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.1&select=data`, {
-      headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` },
-    });
-    if (res.ok) {
-      const rows = await res.json();
-      if (rows && rows.length > 0 && rows[0].data) return rows[0].data;
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.1&select=data`, {
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` },
+      });
+      if (res.ok) {
+        const rows = await res.json();
+        if (rows && rows.length > 0 && rows[0].data) return rows[0].data;
+      }
+    } catch (e) {
+      console.log('Supabase no disponible, cargo del backend:', e.message);
     }
   }
   // fallback: cargar del backend
-  const res = await fetch(`${BACKEND_URL}/auth-cargar`);
-  const data = await res.json();
-  if (data.status === 'ok' && data.auth) return data.auth;
+  try {
+    const res = await fetch(`${BACKEND_URL}/auth-cargar`);
+    const data = await res.json();
+    if (data.status === 'ok' && data.auth) return data.auth;
+  } catch (e) {
+    console.log('No se pudo cargar el auth del backend:', e.message);
+  }
   return null;
 }
 

@@ -52,6 +52,14 @@ def inicializar_db():
                 tipo_iva TEXT
             )
         """)
+        # Sesion de WhatsApp: se guarda en Postgres (y no en /tmp) para que
+        # NO haya que escanear el QR de nuevo en cada deploy.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS kv_auth (
+                clave TEXT PRIMARY KEY,
+                valor TEXT
+            )
+        """)
         conn.commit()
         cur.close()
         print("[db] Tablas creadas OK")
@@ -265,5 +273,50 @@ def limpiar_db():
         return False
     finally:
         conn.close()
+
+
+def guardar_auth(valor):
+    """Guarda la sesion de WhatsApp. Devuelve True si fue a Postgres."""
+    conn = _get_conn()
+    if not conn:
+        return False
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO kv_auth (clave, valor) VALUES ('whatsapp', %s)
+            ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor
+        """, (valor,))
+        conn.commit()
+        cur.close()
+        print("[db] Auth de WhatsApp guardado en Postgres")
+        return True
+    except Exception as e:
+        print(f"[db] Error guardando auth: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
+def cargar_auth():
+    """Devuelve la sesion de WhatsApp, o None si no hay."""
+    conn = _get_conn()
+    if not conn:
+        return None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT valor FROM kv_auth WHERE clave = %s", ("whatsapp",))
+        row = cur.fetchone()
+        cur.close()
+        return row[0] if row else None
+    except Exception as e:
+        print(f"[db] Error cargando auth: {e}")
+        return None
+    finally:
+        conn.close()
+
 
 inicializar_db()

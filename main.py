@@ -255,26 +255,44 @@ AUTH_FILE = os.path.join(interpretacion.OUTPUT_FOLDER, "auth_whatsapp.json")
 
 @app.post("/auth-guardar")
 async def auth_guardar(datos: dict):
+    """Guarda la sesion de WhatsApp.
+
+    Primero intenta Postgres (sobrevive a los deploys) y, si no hay base,
+    cae al archivo local de /tmp (que se borra en cada deploy).
+    Acepta contenido vacio: es como se limpia la sesion con /reset-auth.
+    """
+    contenido = datos.get("auth", "")
     try:
-        contenido = datos.get("auth", "")
-        if not contenido:
-            return {"status": "error", "message": "auth vacio"}
+        try:
+            if database.guardar_auth(contenido):
+                return {"status": "ok", "destino": "postgres"}
+        except Exception as e:
+            print(f"[auth] Postgres no disponible, uso archivo: {e}")
+
         os.makedirs(interpretacion.OUTPUT_FOLDER, exist_ok=True)
         with open(AUTH_FILE, "w", encoding="utf-8") as f:
             json.dump({"auth": contenido}, f)
-        return {"status": "ok"}
+        return {"status": "ok", "destino": "archivo"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
 
 @app.get("/auth-cargar")
 async def auth_cargar():
+    """Devuelve la sesion de WhatsApp (Postgres primero, luego archivo)."""
     try:
+        try:
+            valor = database.cargar_auth()
+            if valor is not None:
+                return {"status": "ok", "auth": valor, "destino": "postgres"}
+        except Exception as e:
+            print(f"[auth] Postgres no disponible, uso archivo: {e}")
+
         if not os.path.exists(AUTH_FILE):
             return {"status": "error", "message": "no hay auth guardado"}
         with open(AUTH_FILE, "r", encoding="utf-8") as f:
             datos = json.load(f)
-        return {"status": "ok", "auth": datos.get("auth", "")}
+        return {"status": "ok", "auth": datos.get("auth", ""), "destino": "archivo"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
