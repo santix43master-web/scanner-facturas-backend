@@ -351,8 +351,9 @@ Reglas:
   "4", "enviar", "sistema", "guardar", "mandar al sistema" → SEND_TO_SYSTEM
   "5", "carpeta", "compartida", "local", "enviar a carpeta" → SEND_TO_LOCAL
   "6", "grabar", "erp", "base de datos", "bd", "grabar en la erp", "grabar en base de datos" → GRABAR_ERP
-  "7", "editar", "corregir", "modificar", "cambiar cantidad", "cambiar total", "arreglar" → EDITAR_ITEM
+  "7", "editar", "corregir", "modificar", "cambiar cantidad", "arreglar" → EDITAR_ITEM
   Si te escriben algo como "2 cantidad 5" o "3 total 25000" (un numero seguido de cantidad o total) → EDITAR_ITEM
+  Nota: solo se puede editar la CANTIDAD; si piden cambiar precio o total, igual devolvé EDITAR_ITEM que el bot les explica.
 - "chau bot", "gracias", "adios", "terminamos" → DEACTIVATE
 - "link", "pagina", "dashboard", "web", "url", "pagina web", "donde veo", "como entro", "quiero ver la pagina", "abrir dashboard" → GET_LINK, responded: "Claro, el dashboard está en https://whatsapp-facturas-bot.onrender.com . Guardate el link."
 - Consultas de estadisticas: "cuanto gaste", "estadisticas", "historial", "facturas de", "mostrame facturas", "total del mes", "promedio", "cuanto tengo guardado" → STATS
@@ -430,7 +431,7 @@ function formatearResultado(datos) {
   texto += `4 - Enviar al sistema\n`;
   texto += `5 - Enviar a carpeta compartida\n`;
   texto += `6 - Grabar en la ERP\n`;
-  texto += `7 - Editar cantidades / totales\n`;
+  texto += `7 - Editar cantidades\n`;
   texto += `\nMandame el número nomas.`;
   return texto;
 }
@@ -453,7 +454,9 @@ function formatearDetalle(datos) {
   return texto;
 }
 
-// ─── OPCIÓN 7 — editar cantidad / total por ítem (antes de grabar en la BD) ───
+// ─── OPCIÓN 7 — editar SOLO la cantidad por ítem (antes de grabar en la BD) ───
+// El total de la línea NO se toca: la base de datos manda el precio unitario
+// dividiendo total / cantidad, así que solo se cambia la cantidad.
 
 // Suma los subtotales y acomoda el desglose de IVA para que no se desincronice.
 function recalcularTotales(datos) {
@@ -472,7 +475,7 @@ function recalcularTotales(datos) {
 
 function formatearAyudaEdicion(datos) {
   const items = Array.isArray(datos.items) ? datos.items : [];
-  let t = '✏️ Editar cantidades y totales (hacelo ANTES de grabar con el 6):\n\n';
+  let t = '✏️ Editar cantidades (hacelo ANTES de grabar con el 6):\n\n';
   items.forEach((it, i) => {
     t += `${i + 1}. ${String(it.descripcion || '?').slice(0, 38)}\n`;
     t += `     ${it.cantidad || 1} x ${Number(it.precio_unitario || 0).toLocaleString()} = ${Number(it.subtotal || 0).toLocaleString()} Gs\n`;
@@ -480,9 +483,9 @@ function formatearAyudaEdicion(datos) {
   t += `\nTotal: ${Number(datos.totalGeneral || 0).toLocaleString()} Gs\n\n`;
   t += 'Mandame la corrección así:\n';
   t += '  2 cantidad 5         → el ítem 2 pasa a 5 unidades\n';
-  t += '  3 total 25000        → el ítem 3 queda en 25.000 Gs\n';
   t += '  editar 2 cantidad 5  (igual, con la palabra)\n';
-  t += '\nCuando termines escribí "listo" y volvés al menú.';
+  t += '\nSolo cambia la cantidad: el total queda como está y el precio unitario se saca dividiendo total / cantidad.\n';
+  t += 'Cuando termines escribí "listo" y volvés al menú.';
   return t;
 }
 
@@ -492,35 +495,31 @@ function editarItem(datos, numItem, campo, valor) {
   if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
     return { ok: false, msg: `No tengo el ítem ${numItem}. Hay ${items.length} (del 1 al ${items.length}).` };
   }
+  const campoLimpio = String(campo || '').toLowerCase();
+  if (campoLimpio !== 'cantidad' && campoLimpio !== 'cant') {
+    return {
+      ok: false,
+      msg: '✏️ Ahora solo se puede editar la CANTIDAD (ej: "2 cantidad 5").\nEl total lo manda tu base de datos y el precio unitario se calcula dividiendo total / cantidad, así que no hace falta tocarlos.',
+    };
+  }
   const it = items[idx];
   const limpio = String(valor).replace(/\./g, '').replace(',', '.');
   const n = Number(limpio);
   if (!isFinite(n) || n <= 0) {
-    return { ok: false, msg: `"${valor}" no es un número válido. Ej: 2 cantidad 5  |  2 total 25000` };
+    return { ok: false, msg: `"${valor}" no es un número válido. Ej: 2 cantidad 5` };
   }
 
   const viejaCant = Number(it.cantidad || 0);
-  const viejoSub = Number(it.subtotal || 0);
-  let resumen;
-
-  if (campo === 'cantidad') {
-    it.cantidad = n;
-    const pUnit = Number(it.precio_unitario || 0);
-    // Si el precio unitario es 0 no se puede recalcular: se conserva el subtotal.
-    it.subtotal = pUnit > 0 ? pUnit * n : viejoSub;
-    it.precio_compra_real = it.subtotal;
-    resumen = `cantidad ${viejaCant} → ${n}\n   ${n} x ${Number(it.precio_unitario || 0).toLocaleString()} = ${Number(it.subtotal || 0).toLocaleString()} Gs`;
-  } else {
-    it.subtotal = n;
-    it.precio_compra_real = n;
-    if (viejaCant > 0) it.precio_unitario = n / viejaCant;
-    resumen = `total ${viejoSub.toLocaleString()} → ${n.toLocaleString()} Gs\n   ${viejaCant} x ${Number(it.precio_unitario || 0).toLocaleString()} = ${n.toLocaleString()} Gs`;
-  }
+  const sub = Number(it.subtotal || 0);
+  it.cantidad = n;
+  // El total de la línea NO cambia: el precio unitario queda total / cantidad.
+  if (sub > 0 && n > 0) it.precio_unitario = sub / n;
+  it.precio_compra_real = sub;
 
   recalcularTotales(datos);
   return {
     ok: true,
-    msg: `✅ Ítem ${numItem} (${String(it.descripcion || '?').slice(0, 32)}):\n   ${resumen}\n\nTotal factura: ${Number(datos.totalGeneral || 0).toLocaleString()} Gs`,
+    msg: `✅ Ítem ${numItem} (${String(it.descripcion || '?').slice(0, 32)}):\n   cantidad ${viejaCant} → ${n}\n   ${n} x ${Number(it.precio_unitario || 0).toLocaleString()} = ${sub.toLocaleString()} Gs\n\nTotal factura: ${Number(datos.totalGeneral || 0).toLocaleString()} Gs`,
   };
 }
 
