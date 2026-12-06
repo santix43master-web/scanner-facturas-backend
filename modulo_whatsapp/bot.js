@@ -473,6 +473,24 @@ function recalcularTotales(datos) {
   return datos;
 }
 
+// Entiende las varias formas de pedir la edición de un ítem:
+//   "1 cantidad 8", "editar 1 cantidad 8", "item 1 cantidad 8",
+//   "editar item 1 cantidad 8", "cantidad 8 item 1", "6 cantidad 8 item 1"
+// Si dicen "item N" ese manda; sino, el número que va antes del campo.
+// Devuelve { item, campo, valor } o null si no es una edición.
+function parseEdicionTexto(texto) {
+  const t = String(texto || '').trim();
+  const mCampo = t.match(/\b(cantidad|cant|unidades|uds|total|precio|pu)\b\s*(?:a|=|:|-)?\s*([\d.,]+)/i);
+  if (!mCampo) return null;
+  const campo = mCampo[1].toLowerCase();
+  const valor = mCampo[2];
+  const mItem = t.match(/(?:item|ítem|articulo|artículo|art|n°|nº|#)\s*(\d+)/i);
+  if (mItem) return { item: mItem[1], campo, valor };
+  const antes = t.slice(0, t.toLowerCase().indexOf(campo)).match(/(\d+)\s*$/);
+  if (antes) return { item: antes[1], campo, valor };
+  return null;
+}
+
 function formatearAyudaEdicion(datos) {
   const items = Array.isArray(datos.items) ? datos.items : [];
   let t = '✏️ Editar cantidades (hacelo ANTES de grabar con el 6):\n\n';
@@ -1202,10 +1220,17 @@ async function iniciarBot() {
       // ── Edición de ítems (opción 7) ──
       // Se intercepta ANTES de parseInt: "2 cantidad 5" parseInt lo leería
       // como la opción 2 y mandaría a bajar el JSON por error.
-      const mEdicion = texto.match(/^\s*(?:editar\s+)?(\d+)\s*(cantidad|cant|total|precio|pu)\s*([\d.,]+)\s*[gs]*$/i);
+      const mEdicion = parseEdicionTexto(texto);
       if (mEdicion) {
-        const resEdicion = editarItem(datos, mEdicion[1], mEdicion[2], mEdicion[3]);
+        const resEdicion = editarItem(datos, mEdicion.item, mEdicion.campo, mEdicion.valor);
         await sock.sendMessage(jid, { text: resEdicion.msg });
+        return;
+      }
+      // Si el mensaje huele a una edición pero no se pudo entender, NO lo
+      // dejamos caer en parseInt (podría leer "6 cantidad 8 item 1" como la
+      // opción 6 y grabar la factura sin editar). Mandamos la ayuda nomás.
+      if (/\d/.test(texto) && /\b(cantidad|cant|precio|pu|total)\b/i.test(texto)) {
+        await sock.sendMessage(jid, { text: formatearAyudaEdicion(datos) });
         return;
       }
       if (/^\s*(listo|listoo|ok|termine|terminado|volver|menu)\s*$/i.test(texto)) {
@@ -1213,7 +1238,9 @@ async function iniciarBot() {
         return;
       }
 
-      let opcion = parseInt(texto);
+      // Solo un 1-7 solito vale como opción directa; el resto tiene que
+      // interpretarlo el GPT. Así ningún texto suelto dispara un grabado.
+      let opcion = /^\s*[1-7]\s*$/.test(texto) ? parseInt(texto, 10) : null;
       let gptResponse = null;
 
       if (!/^[1-7]$/.test(texto)) {
