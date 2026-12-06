@@ -272,7 +272,7 @@ async def auth_guardar(datos: dict):
         os.makedirs(interpretacion.OUTPUT_FOLDER, exist_ok=True)
         with open(AUTH_FILE, "w", encoding="utf-8") as f:
             json.dump({"auth": contenido}, f)
-        return {"status": "ok", "destino": "archivo"}
+        return {"status": "ok", "destino": "archivo", "db": database.ultimo_error()}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -289,10 +289,12 @@ async def auth_cargar():
             print(f"[auth] Postgres no disponible, uso archivo: {e}")
 
         if not os.path.exists(AUTH_FILE):
-            return {"status": "error", "message": "no hay auth guardado"}
+            return {"status": "error", "message": "no hay auth guardado",
+                    "destino": "ninguno", "db": database.ultimo_error()}
         with open(AUTH_FILE, "r", encoding="utf-8") as f:
             datos = json.load(f)
-        return {"status": "ok", "auth": datos.get("auth", ""), "destino": "archivo"}
+        return {"status": "ok", "auth": datos.get("auth", ""),
+                "destino": "archivo", "db": database.ultimo_error()}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 

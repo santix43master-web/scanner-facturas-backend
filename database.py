@@ -5,13 +5,26 @@ from psycopg2.extras import execute_values
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
+# Ultimo error de base de datos, para poder verlo desde /auth-guardar y
+# /auth-cargar sin tener que abrir los logs de Render.
+ESTADO = {"error": ""}
+
+def ultimo_error():
+    return ESTADO["error"]
+
+def _set_error(msg):
+    ESTADO["error"] = msg
+    print(f"[db] {msg}")
+
 def _get_conn():
     if not DATABASE_URL:
+        _set_error("sin DATABASE_URL en el entorno")
         return None
     try:
+        ESTADO["error"] = ""
         return psycopg2.connect(DATABASE_URL)
     except Exception as e:
-        print(f"[db] Error conectando: {e}")
+        _set_error(f"conexion: {e}")
         return None
 
 def inicializar_db():
@@ -63,8 +76,9 @@ def inicializar_db():
         conn.commit()
         cur.close()
         print("[db] Tablas creadas OK")
+        ESTADO["error"] = ""
     except Exception as e:
-        print(f"[db] Error creando tablas: {e}")
+        _set_error(f"creando tablas: {e}")
     finally:
         conn.close()
 
@@ -291,7 +305,7 @@ def guardar_auth(valor):
         print("[db] Auth de WhatsApp guardado en Postgres")
         return True
     except Exception as e:
-        print(f"[db] Error guardando auth: {e}")
+        _set_error(f"guardando auth: {e}")
         try:
             conn.rollback()
         except Exception:
@@ -311,9 +325,11 @@ def cargar_auth():
         cur.execute("SELECT valor FROM kv_auth WHERE clave = %s", ("whatsapp",))
         row = cur.fetchone()
         cur.close()
+        if row is None:
+            ESTADO["error"] = ""
         return row[0] if row else None
     except Exception as e:
-        print(f"[db] Error cargando auth: {e}")
+        _set_error(f"cargando auth: {e}")
         return None
     finally:
         conn.close()
