@@ -1092,6 +1092,31 @@ async function iniciarBot() {
     generateHighQualityLink: true,
   });
 
+  // ── Workaround Baileys #2553 — notificaciones del celular ────────────────
+  // En cada 'creds.update' PARCIAL (sin campo `me`), Baileys manda un
+  // <presence/> sin tipo, que WhatsApp lee como "disponible / en línea".
+  // Como eso pasa en cada actualización de claves, la cuenta queda 24/7
+  // "en línea" y WhatsApp DEJA DE MANDAR las notificaciones push al celular
+  // (los mensajes llegan sin leer, pero sin banner). Por eso el bot, aunque
+  // tenga markOnlineOnConnect: false, igual te dejaba en línea.
+  // El fix oficial de Baileys todavía no entró, así que acá normalizamos el
+  // evento: le pegamos el `me` guardado para que la comparación interna no
+  // dispare el presence. Si Baileys lo arregla en una versión futura, este
+  // parche queda inocuo (no hace nada).
+  const emitOriginal = sock.ev.emit.bind(sock.ev);
+  sock.ev.emit = (evento, data) => {
+    if (
+      evento === 'creds.update' &&
+      data &&
+      typeof data === 'object' &&
+      data.me === undefined &&
+      state.creds && state.creds.me
+    ) {
+      return emitOriginal(evento, { ...data, me: state.creds.me });
+    }
+    return emitOriginal(evento, data);
+  };
+
   sock.ev.on('creds.update', saveCreds);
 
   const origSend = sock.sendMessage.bind(sock);
