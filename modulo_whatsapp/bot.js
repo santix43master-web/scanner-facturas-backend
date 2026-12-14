@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const PDFDocument = require('pdfkit');
 const OpenAI = require('openai');
+const pino = require('pino');
 
 
 const SUCURSALES_VALIDAS = ["Minimarket LF", "Local 1"];
@@ -1090,10 +1091,15 @@ async function iniciarBot() {
     syncFullHistory: false,
     markOnlineOnConnect: false,
     generateHighQualityLink: true,
+    // Debug para el diagnóstico de notificaciones: si el bug de Baileys #2553
+    // se dispara, aparece "updated pushName" en los logs de Render.
+    logger: pino({ level: 'debug' }),
   });
 
+  console.log('[NOTIF] parche Baileys #2553 activo (presence normalizado)');
+
   // ── Workaround Baileys #2553 — notificaciones del celular ────────────────
-  // En cada 'creds.update' PARCIAL (sin campo `me`), Baileys manda un
+  // En cada 'creds.update' PARCIAL (sin nombre de usuario), Baileys manda un
   // <presence/> sin tipo, que WhatsApp lee como "disponible / en línea".
   // Como eso pasa en cada actualización de claves, la cuenta queda 24/7
   // "en línea" y WhatsApp DEJA DE MANDAR las notificaciones push al celular
@@ -1104,17 +1110,32 @@ async function iniciarBot() {
   // dispare el presence. Si Baileys lo arregla en una versión futura, este
   // parche queda inocuo (no hace nada).
   const emitOriginal = sock.ev.emit.bind(sock.ev);
+  let ultimoAvisoNormalizado = 0;
   sock.ev.emit = (evento, data) => {
-    if (
-      evento === 'creds.update' &&
-      data &&
-      typeof data === 'object' &&
-      data.me === undefined &&
-      state.creds && state.creds.me
-    ) {
-      return emitOriginal(evento, { ...data, me: state.creds.me });
+    if (evento === 'creds.update' && data && typeof data === 'object') {
+      const nombreActual = state.creds && state.creds.me ? state.creds.me.name : undefined;
+      const nombreEnUpdate = data.me ? data.me.name : undefined;
+      // Solo normalizamos cuando el update NO trae nombre (parcial): si trae
+      // un nombre nuevo de verdad, se deja pasar para anunciarlo con normalidad.
+      if (typeof nombreActual === 'string' && typeof nombreEnUpdate !== 'string') {
+        const me = data.me
+          ? { ...state.creds.me, ...data.me, name: nombreActual }
+          : state.creds.me;
+        if (Date.now() - ultimoAvisoNormalizado > 60000) {
+          ultimoAvisoNormalizado = Date.now();
+          console.log('[NOTIF] creds.update parcial normalizado → no se manda <presence/> (Baileys #2553)');
+        }
+        return emitOriginal(evento, { ...data, me });
+      }
     }
     return emitOriginal(evento, data);
+  };
+
+  // Diagnóstico: cada presence pedido (conectado = unavailable) queda en log.
+  const presenciaOriginal = sock.sendPresenceUpdate.bind(sock);
+  sock.sendPresenceUpdate = async (tipo, jid) => {
+    console.log(`[NOTIF] sendPresenceUpdate: ${tipo}`);
+    return presenciaOriginal(tipo, jid);
   };
 
   sock.ev.on('creds.update', saveCreds);
