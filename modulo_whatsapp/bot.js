@@ -312,6 +312,9 @@ server.listen(PORT, () => console.log(`✅ HTTP server on port ${PORT}`));
 const usuarios = {};
 const sentIds = new Set();
 let reconnectAttempts = 0;
+// Capa C (presence): timer del watchdog que reafirma "offline" cada 10 min.
+// Va a nivel módulo para poder limpiarlo en cada reconexión y no acumularlos.
+let watchdogOffline = null;
 
 const openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
 
@@ -1115,8 +1118,29 @@ async function iniciarBot() {
     if (evento === 'creds.update' && data && typeof data === 'object') {
       const nombreActual = state.creds && state.creds.me ? state.creds.me.name : undefined;
       const nombreEnUpdate = data.me ? data.me.name : undefined;
-      // Solo normalizamos cuando el update NO trae nombre (parcial): si trae
-      // un nombre nuevo de verdad, se deja pasar para anunciarlo con normalidad.
+      // ── Capa B: el update trae un nombre NUEVO (llegada en sesión recién
+      // escaneada o cambio de perfil). Baileys lo compara, ve "distinto" y
+      // manda <presence> SIN tipo = "en línea" → WhatsApp corta los push.
+      // Pre-asignamos el nombre en state.creds.me para que la comparación
+      // interna coincida y NO dispare el presence, y enseguida afirmamos
+      // 'unavailable' para dejar la cuenta comprobadamente offline.
+      if (typeof nombreEnUpdate === 'string' && nombreEnUpdate !== nombreActual) {
+        if (state.creds && state.creds.me) {
+          state.creds.me = { ...state.creds.me, ...data.me };
+          console.log(`[NOTIF] nombre "${nombreEnUpdate}" recibido → sin <presence> (Baileys #2553)`);
+          const resultado = emitOriginal(evento, data);
+          sock.sendPresenceUpdate('unavailable').catch(() => {});
+          return resultado;
+        }
+        // Sin me en creds todavía: se deja pasar, pero se afirma offline
+        // apenas termina de procesarse (el presence suelto queda neutralizado).
+        console.log(`[NOTIF] nombre "${nombreEnUpdate}" en creds frescas → forzando offline (Baileys #2553)`);
+        const resultado = emitOriginal(evento, data);
+        setTimeout(() => sock.sendPresenceUpdate('unavailable').catch(() => {}), 300);
+        return resultado;
+      }
+      // Updates PARCIALES (sin nombre): se normalizan con el nombre guardado
+      // para que la comparación interna no dispare el presence (Baileys #2553).
       if (typeof nombreActual === 'string' && typeof nombreEnUpdate !== 'string') {
         const me = data.me
           ? { ...state.creds.me, ...data.me, name: nombreActual }
@@ -1137,6 +1161,37 @@ async function iniciarBot() {
     console.log(`[NOTIF] sendPresenceUpdate: ${tipo}`);
     return presenciaOriginal(tipo, jid);
   };
+
+  // ── Capa A: al abrir la conexión, forzar la cuenta a "offline" ────────────
+  // Baileys ya intenta su propio 'unavailable' con markOnlineOnConnect:false,
+  // pero lo descarta si todavía no hay nombre en creds (guard interno). Acá
+  // reintentamos unos segundos hasta que el nombre esté y quede afuera.
+  async function forzarOfflineAlConectar(intento = 0) {
+    try {
+      const conNombre = state.creds && state.creds.me && typeof state.creds.me.name === 'string';
+      if (conNombre) {
+        await sock.sendPresenceUpdate('unavailable');
+        console.log('[NOTIF] cuenta forzada a offline al conectar');
+        return;
+      }
+      if (intento < 15) setTimeout(() => forzarOfflineAlConectar(intento + 1), 2000);
+    } catch (e) {
+      console.log('[NOTIF] forzar offline falló:', e && e.message);
+    }
+  }
+
+  // ── Capa C: watchdog cada 10 minutos ──────────────────────────────────────
+  // Aunque algún camino desconocido deje la cuenta "en línea", en ≤10 min se
+  // vuelve a afirmar 'unavailable' (idempotente e inofensivo: si tu celular
+  // está usando WhatsApp, el "available" del teléfono manda igual).
+  if (watchdogOffline) clearInterval(watchdogOffline);
+  watchdogOffline = setInterval(() => {
+    try {
+      if (state.creds && state.creds.me && typeof state.creds.me.name === 'string') {
+        sock.sendPresenceUpdate('unavailable').catch(() => {});
+      }
+    } catch {}
+  }, 10 * 60 * 1000);
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -1434,8 +1489,11 @@ async function iniciarBot() {
       ultimoQR = null;
       reconnectAttempts = 0;
       guardarAuthRemoto();
+      // Capa A: cada reconexión fuerza la cuenta a offline (log en [NOTIF]).
+      forzarOfflineAlConectar();
     }
     if (connection === 'close') {
+      if (watchdogOffline) { clearInterval(watchdogOffline); watchdogOffline = null; }
       reconnectAttempts++;
       const delay = Math.min(5000 * reconnectAttempts, 120000);
       console.log(`❌ Conexión cerrada, reconectando en ${delay / 1000}s... (intento ${reconnectAttempts})`);
