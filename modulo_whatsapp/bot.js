@@ -338,8 +338,19 @@ h1{color:#1a237e;margin-bottom:8px}
       const pend = colaAgente.filter(c => c.estado === 'pendiente').slice(0, 5);
       pend.forEach(c => { c.estado = 'procesando'; c.intentos = (c.intentos || 0) + 1; c.tsProc = ahora; });
       guardarCola();
+      // Las fotos viajan en base64 para que el relay las pase a OpenCode con --file
+      const mensajes = pend.map(c => {
+        const o = { id: c.id, jid: c.jid, texto: c.texto, ts: c.ts };
+        if (c.archivo) {
+          try {
+            o.nombre = path.basename(c.archivo);
+            o.imagen = fs.readFileSync(path.join(__dirname, c.archivo)).toString('base64');
+          } catch {}
+        }
+        return o;
+      });
       res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-      return res.end(JSON.stringify({ ok: true, mensajes: pend }));
+      return res.end(JSON.stringify({ ok: true, mensajes }));
     }
 
     if (url === '/agente/responder' && req.method === 'POST') {
@@ -351,6 +362,7 @@ h1{color:#1a237e;margin-bottom:8px}
           const i = colaAgente.findIndex(c => c.id === id);
           const item = i >= 0 ? colaAgente.splice(i, 1)[0] : null;
           guardarCola();
+          if (item && item.archivo) { try { fs.unlinkSync(path.join(__dirname, item.archivo)); } catch {} }
           if (item && (texto || (Array.isArray(imagenes) && imagenes.length))) {
             if (!sockGlobal) throw new Error('bot no conectado a WhatsApp');
             const imgs = Array.isArray(imagenes) ? imagenes.slice(0, 3) : [];
@@ -389,6 +401,7 @@ h1{color:#1a237e;margin-bottom:8px}
           if (item) {
             if (item.intentos >= 3) {
               colaAgente = colaAgente.filter(c => c.id !== id);
+              if (item.archivo) { try { fs.unlinkSync(path.join(__dirname, item.archivo)); } catch {} }
               try {
                 if (sockGlobal) await sockGlobal.sendMessage(item.jid, { text: `⚠️ El agente no pudo responder (${motivo || 'error'}). Probá de nuevo.` });
               } catch {}
@@ -1429,6 +1442,30 @@ async function iniciarBot() {
         try { await sock.sendMessage(jid, { react: { text: '🧠', key: msg.key } }); } catch {}
         return;
       }
+    }
+
+    // Foto en modo agente: NO va a la extracción de facturas (Opus) — va al
+    // agente con la imagen adjunta. En modo normal la foto sigue yendo al
+    // flujo de facturas de siempre.
+    if (activo && modoAgente[jid] && msg.message?.imageMessage) {
+      try {
+        const buffer = await descargarImagen(msg);
+        const idFoto = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+        fs.mkdirSync(path.join(__dirname, 'adjuntos'), { recursive: true });
+        const archivo = path.join('adjuntos', `${idFoto}.jpg`);
+        fs.writeFileSync(path.join(__dirname, archivo), buffer);
+        colaAgente.push({
+          id: idFoto, jid, texto: caption || '📷 Te mando una foto.',
+          ts: Date.now(), estado: 'pendiente', intentos: 0, archivo
+        });
+        guardarCola();
+        console.log(`[AGENTE] cola foto → ${jid.split('@')[0]} (${buffer.length} bytes)`);
+        try { await sock.sendMessage(jid, { react: { text: '🧠', key: msg.key } }); } catch {}
+      } catch (e) {
+        console.log('[AGENTE] error guardando foto:', e.message);
+        await sock.sendMessage(jid, { text: '❌ No pude guardar la foto, probá de nuevo.' });
+      }
+      return;
     }
 
     // Re-activate options for any natural request when datos exist but pendiente is off

@@ -15,6 +15,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 
 const BOT_URL = (process.env.BOT_URL || 'https://whatsapp-facturas-bot.onrender.com').replace(/\/+$/, '');
 const CLI = process.env.OPENCODE_CLI || 'C:\\Users\\Santiago\\AppData\\Local\\Programs\\@opencode-aidesktop\\resources\\opencode-cli.exe';
@@ -55,15 +56,24 @@ async function pedir(metodo, ruta, datos) {
   return j;
 }
 
-// Corre OpenCode con el mensaje y devuelve la respuesta final
-function correrAgente(jid, texto) {
+// Corre OpenCode con el mensaje (y la foto adjunta si la hay) y devuelve la
+// respuesta final
+function correrAgente(m) {
+  const { jid, texto } = m;
   return new Promise((resolver, rechazar) => {
     if (!sesiones[jid]) {
       sesiones[jid] = 'seswsp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       guardarSesiones();
     }
     const args = ['run', '--session', sesiones[jid], '--format', 'json', '--auto',
-      '--model', MODELO, '--title', 'WSP ' + jid.split('@')[0], texto];
+      '--model', MODELO, '--title', 'WSP ' + jid.split('@')[0]];
+    // Foto: se escribe a un archivo temporal y se adjunta con --file
+    let tmp = null;
+    if (m.imagen) {
+      tmp = path.join(os.tmpdir(), 'agente-' + m.id + '.jpg');
+      try { fs.writeFileSync(tmp, Buffer.from(m.imagen, 'base64')); args.push('--file', tmp); } catch { tmp = null; }
+    }
+    args.push(texto);
     // stdio: stdin='ignore' es CLAVE — con la tubería abierta por defecto,
     // opencode-cli espera EOF en stdin y se colga antes de arrancar (nunca
     // creaba la sesión). stdout/stderr sí se capturan para parsear la respuesta.
@@ -80,6 +90,7 @@ function correrAgente(jid, texto) {
     hijo.on('error', e => { clearTimeout(reloj); rechazar(e); });
     hijo.on('close', codigo => {
       clearTimeout(reloj);
+      if (tmp) { try { fs.unlinkSync(tmp); } catch {} }
       if (codigo !== 0) return rechazar(new Error((err || salida).slice(0, 400) || ('salida con código ' + codigo)));
       try { resolver(extraerTexto(salida)); } catch (e) { rechazar(e); }
     });
@@ -123,7 +134,7 @@ async function tick() {
       console.log(`[${new Date().toLocaleTimeString()}] 📩 ${de}: ${String(m.texto).slice(0, 70)}`);
       try {
         const antes = new Set(listarCapturas().map(x => x.f));
-        const respuesta = await correrAgente(m.jid, m.texto);
+        const respuesta = await correrAgente(m);
         // ¿El agente guardó capturas mientras trabajaba? Las mandamos también.
         const payload = { id: m.id, texto: respuesta };
         const nuevas = listarCapturas().filter(x => !antes.has(x.f)).slice(-3);
