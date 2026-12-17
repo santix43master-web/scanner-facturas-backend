@@ -438,6 +438,9 @@ h1{color:#1a237e;margin-bottom:8px}
 server.listen(PORT, () => console.log(`✅ HTTP server on port ${PORT}`));
 
 const usuarios = {};
+// Última foto recibida por usuario (modo normal): se guarda para el
+// escaneo bajo demanda — el Opus solo corre cuando piden "escaneá".
+const ultimasFotos = new Map();
 const sentIds = new Set();
 
 // ── Fase 1: modo agente (WhatsApp → OpenCode) ──
@@ -561,6 +564,28 @@ async function procesarFactura(buffer, sucursal) {
     headers: form.getHeaders(),
   });
   return await res.json();
+}
+
+// Análisis barato de la foto: gpt-4o-mini con visión (una fracción de
+// centavo) en vez del Opus de siempre. Solo dice qué se ve — el escaneo
+// completo queda para cuando el usuario pide "escaneá".
+async function analizarFotoBarato(buffer) {
+  if (!openai) return null;
+  try {
+    const r = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'En 1-2 frases, en español y sin emojis: describí qué se ve en esta foto. Si es una factura, decí de quién es y qué se alcanza a leer. Si no es factura, decí qué es.' },
+          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${buffer.toString('base64')}` } },
+        ],
+      }],
+      max_tokens: 150,
+      temperature: 0.3,
+    });
+    return (r.choices[0].message.content || '').trim();
+  } catch { return null; }
 }
 
 function formatearResultado(datos) {
@@ -1445,8 +1470,8 @@ async function iniciarBot() {
     }
 
     // Foto en modo agente: NO va a la extracción de facturas (Opus) — va al
-    // agente con la imagen adjunta. En modo normal la foto sigue yendo al
-    // flujo de facturas de siempre.
+    // agente con la imagen adjunta. En modo normal la foto se analiza barato
+    // y se guarda: el escaneo completo (Opus) solo corre si pide "escaneá".
     if (activo && modoAgente[jid] && msg.message?.imageMessage) {
       try {
         const buffer = await descargarImagen(msg);
@@ -1478,12 +1503,18 @@ async function iniciarBot() {
 
     if (!activo) return;
 
-    if (msg.message?.imageMessage) {
-      await sock.sendMessage(jid, { text: 'Dale, dejame ver...' });
-
+    // ── Escaneo bajo demanda ──
+    // La foto llegó y se analizó barato; el Opus + facturasDB + opciones
+    // solo corre cuando lo pide explícitamente ("escaneá").
+    if (texto && /escane/i.test(texto)) {
+      const buf = ultimasFotos.get(jid);
+      if (!buf) {
+        await sock.sendMessage(jid, { text: 'Mandame primero la foto que querés escanear.' });
+        return;
+      }
+      await sock.sendMessage(jid, { text: 'Escaneando, dame un segundo...' });
       try {
-        const buffer = await descargarImagen(msg);
-        const datos = await procesarFactura(buffer, usuarios[jid]?.sucursal);
+        const datos = await procesarFactura(buf, usuarios[jid]?.sucursal);
 
         if (datos && !datos.error) {
           const dbSuc = (usuarios[jid]?.sucursal || 'General').replace(' ', '_');
@@ -1505,6 +1536,24 @@ async function iniciarBot() {
 
         usuarios[jid] = { ...usuarios[jid], datos, pendiente: true };
         await sock.sendMessage(jid, { text: formatearResultado(datos) });
+      } catch (e) {
+        await sock.sendMessage(jid, { text: `Upa, algo salio mal: ${e.message}` });
+      }
+      return;
+    }
+
+    if (msg.message?.imageMessage) {
+      await sock.sendMessage(jid, { text: 'Dale, dejame ver...' });
+
+      try {
+        const buffer = await descargarImagen(msg);
+        // Escaneo bajo demanda: guardamos la foto y solo analizamos barato.
+        // El escaneo completo (Opus + sistema) corre si después pide "escaneá".
+        ultimasFotos.set(jid, buffer);
+        const breve = await analizarFotoBarato(buffer);
+        await sock.sendMessage(jid, {
+          text: `${breve || 'Foto guardada.'}\n\n💡 Cuando quieras el escaneo completo con búsqueda en el sistema, decime *escaneá*.`,
+        });
       } catch (e) {
         await sock.sendMessage(jid, { text: `Upa, algo salio mal: ${e.message}` });
       }
