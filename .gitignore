@@ -30,3 +30,8 @@ Thumbs.db
 # Temp
 *.tmp
 *.bak
+
+# Fase 1 agente (datos locales, nunca se suben al repo público)
+agente-token.txt
+agente-sesiones.json
+cola_agente.json

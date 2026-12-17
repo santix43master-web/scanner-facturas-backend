@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+// ── Fase 1: Relay WhatsApp → OpenCode ─────────────────────────────────────
+// Corre en la PC de Santiago. Cada pocos segundos le pregunta al bot (en
+// Render) si hay mensajes en modo agente, se los pasa a OpenCode (una sesión
+// por chat de WhatsApp) y manda la respuesta de vuelta al bot, que la manda
+// por WhatsApp.
+//
+// Requisitos: Node 18+, el CLI de OpenCode y el token AGENTE_TOKEN (igual al
+// configurado en Render). El token se toma de la variable de entorno o del
+// archivo agente-token.txt junto a este script (nunca va hardcodeado: el
+// repo es público).
+//
+// Uso:  node agente-relay.js      (o doble clic en iniciar-agente.bat)
+
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+
+const BOT_URL = (process.env.BOT_URL || 'https://whatsapp-facturas-bot.onrender.com').replace(/\/+$/, '');
+const CLI = process.env.OPENCODE_CLI || 'C:\\Users\\Santiago\\AppData\\Local\\Programs\\@opencode-aidesktop\\resources\\opencode-cli.exe';
+const MODELO = process.env.AGENTE_MODEL || 'anthropic/claude-sonnet-5-5';
+const INTERVALO = Number(process.env.AGENTE_INTERVALO || 3000);
+const SESIONES_ARCHIVO = path.join(__dirname, 'agente-sesiones.json');
+const TOKEN_ARCHIVO = path.join(__dirname, 'agente-token.txt');
+
+// Token: env o archivo local
+let TOKEN = process.env.AGENTE_TOKEN || '';
+if (!TOKEN && fs.existsSync(TOKEN_ARCHIVO)) TOKEN = fs.readFileSync(TOKEN_ARCHIVO, 'utf8').trim();
+if (!TOKEN) { console.error('❌ Falta AGENTE_TOKEN (variable de entorno o agente-token.txt).'); process.exit(1); }
+
+// Sesiones de OpenCode: un jid de WhatsApp → un session id (persistido para
+// que la conversación de cada chat siga teniendo memoria al reiniciar)
+let sesiones = {};
+try { if (fs.existsSync(SESIONES_ARCHIVO)) sesiones = JSON.parse(fs.readFileSync(SESIONES_ARCHIVO, 'utf8')); } catch {}
+function guardarSesiones() { try { fs.writeFileSync(SESIONES_ARCHIVO, JSON.stringify(sesiones, null, 2)); } catch {} }
+
+async function pedir(metodo, ruta, datos) {
+  const r = await fetch(BOT_URL + ruta, {
+    method: metodo,
+    headers: { 'Content-Type': 'application/json', 'x-agente-token': TOKEN },
+    body: datos ? JSON.stringify(datos) : undefined,
+    signal: AbortSignal.timeout(90000) // Render puede tardar en despertar
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`HTTP ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  return j;
+}
+
+// Corre OpenCode con el mensaje y devuelve la respuesta final
+function correrAgente(jid, texto) {
+  return new Promise((resolver, rechazar) => {
+    if (!sesiones[jid]) {
+      sesiones[jid] = 'seswsp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      guardarSesiones();
+    }
+    const args = ['run', '--session', sesiones[jid], '--format', 'json', '--auto',
+      '--model', MODELO, '--title', 'WSP ' + jid.split('@')[0], texto];
+    const hijo = spawn(CLI, args, { windowsHide: true });
+    let salida = '', err = '';
+    hijo.stdout.on('data', d => salida += d);
+    hijo.stderr.on('data', d => err += d);
+    hijo.on('error', e => rechazar(e));
+    hijo.on('close', codigo => {
+      if (codigo !== 0) return rechazar(new Error((err || salida).slice(0, 400) || ('salida con código ' + codigo)));
+      try { resolver(extraerTexto(salida)); } catch (e) { rechazar(e); }
+    });
+  });
+}
+
+// --format json emite NDJSON: la respuesta final viene en líneas
+// {"type":"text","part":{"text":"..."}} (verificado con opencode run)
+function extraerTexto(ndjson) {
+  const partes = [];
+  for (const linea of ndjson.split(/\r?\n/)) {
+    if (!linea.trim()) continue;
+    let o;
+    try { o = JSON.parse(linea); } catch { continue; } // ruido que no es JSON
+    if (o.type === 'error') throw new Error(o.error && o.error.message ? o.error.message : 'error de OpenCode');
+    if (o.type === 'text' && o.part && typeof o.part.text === 'string') partes.push(o.part.text);
+  }
+  const texto = partes.join('').trim();
+  if (!texto) throw new Error('OpenCode no devolvió texto');
+  return texto;
+}
+
+let ocupado = false;
+async function tick() {
+  if (ocupado) return; // no se pisan dos tandas
+  ocupado = true;
+  try {
+    const { mensajes } = await pedir('GET', '/agente/pendientes');
+    for (const m of mensajes) {
+      const de = (m.jid || '').split('@')[0];
+      console.log(`[${new Date().toLocaleTimeString()}] 📩 ${de}: ${String(m.texto).slice(0, 70)}`);
+      try {
+        const respuesta = await correrAgente(m.jid, m.texto);
+        await pedir('POST', '/agente/responder', { id: m.id, texto: respuesta });
+        console.log(`[${new Date().toLocaleTimeString()}] ✅ respondido a ${de}`);
+      } catch (e) {
+        console.error(`[${new Date().toLocaleTimeString()}] ❌ ${m.id}: ${e.message}`);
+        try { await pedir('POST', '/agente/fallo', { id: m.id, motivo: String(e.message).slice(0, 300) }); } catch (e2) { console.error('  no se pudo avisar el fallo:', e2.message); }
+      }
+    }
+  } catch (e) {
+    console.error(`[${new Date().toLocaleTimeString()}] ⚠️ poll: ${e.message}`);
+  } finally {
+    ocupado = false;
+  }
+}
+
+console.log(`🤖 Relay agente → ${BOT_URL}`);
+console.log(`🧠 Modelo: ${MODELO}`);
+console.log(`⏱️  Cada ${INTERVALO} ms — dejá esta ventana abierta.`);
+tick();
+setInterval(tick, INTERVALO);

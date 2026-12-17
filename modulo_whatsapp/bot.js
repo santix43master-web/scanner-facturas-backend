@@ -306,11 +306,129 @@ h1{color:#1a237e;margin-bottom:8px}
     }
     return;
   }
+
+  // ── Fase 1: cola del agente — la consume agente-relay.js (PC de Santiago) ──
+  if (url.startsWith('/agente/')) {
+    if (!AGENTE_TOKEN) {
+      res.writeHead(503, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      return res.end(JSON.stringify({ error: 'Falta configurar AGENTE_TOKEN en Render' }));
+    }
+    if (!agenteTokenOk(req, url)) {
+      res.writeHead(401, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      return res.end(JSON.stringify({ error: 'Token invalido' }));
+    }
+
+    if (url.startsWith('/agente/pendientes') && req.method === 'GET') {
+      // Re-entrega: si el relay agarró mensajes y murió (PC apagada), vuelven
+      // a la cola a los 3 min. A la 3ra oportunidad fallida se avisa al chat.
+      const ahora = Date.now();
+      for (const c of colaAgente) {
+        if (c.estado === 'procesando' && ahora - (c.tsProc || 0) > 180000) {
+          if (c.intentos >= 3) {
+            c.estado = 'fallido';
+            if (!c.aviso) {
+              c.aviso = true;
+              try { if (sockGlobal) sockGlobal.sendMessage(c.jid, { text: '⚠️ El agente no pudo responder (estaba desconectado). Probá de nuevo.' }).catch(() => {}); } catch {}
+            }
+          } else {
+            c.estado = 'pendiente';
+          }
+        }
+      }
+      const pend = colaAgente.filter(c => c.estado === 'pendiente').slice(0, 5);
+      pend.forEach(c => { c.estado = 'procesando'; c.intentos = (c.intentos || 0) + 1; c.tsProc = ahora; });
+      guardarCola();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      return res.end(JSON.stringify({ ok: true, mensajes: pend }));
+    }
+
+    if (url === '/agente/responder' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', async () => {
+        try {
+          const { id, texto } = JSON.parse(body);
+          const i = colaAgente.findIndex(c => c.id === id);
+          const item = i >= 0 ? colaAgente.splice(i, 1)[0] : null;
+          guardarCola();
+          if (item && texto) {
+            if (!sockGlobal) throw new Error('bot no conectado a WhatsApp');
+            await sockGlobal.sendMessage(item.jid, { text: String(texto).slice(0, 4000) });
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify({ ok: true }));
+        } catch (e) {
+          res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify({ error: e.message }));
+        }
+      });
+      return;
+    }
+
+    if (url === '/agente/fallo' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', async () => {
+        try {
+          const { id, motivo } = JSON.parse(body);
+          const item = colaAgente.find(c => c.id === id);
+          if (item) {
+            if (item.intentos >= 3) {
+              colaAgente = colaAgente.filter(c => c.id !== id);
+              try {
+                if (sockGlobal) await sockGlobal.sendMessage(item.jid, { text: `⚠️ El agente no pudo responder (${motivo || 'error'}). Probá de nuevo.` });
+              } catch {}
+            } else {
+              item.estado = 'pendiente';
+            }
+          }
+          guardarCola();
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify({ ok: true }));
+        } catch (e) {
+          res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify({ error: e.message }));
+        }
+      });
+      return;
+    }
+
+    if (url.startsWith('/agente/estado')) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      return res.end(JSON.stringify({
+        ok: true,
+        cola: colaAgente.length,
+        pendientes: colaAgente.filter(c => c.estado === 'pendiente').length,
+        procesando: colaAgente.filter(c => c.estado === 'procesando').length,
+        chatsAgente: Object.keys(modoAgente).filter(j => modoAgente[j]).length
+      }));
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    return res.end(JSON.stringify({ error: 'Ruta agente desconocida' }));
+  }
 });
 server.listen(PORT, () => console.log(`✅ HTTP server on port ${PORT}`));
 
 const usuarios = {};
 const sentIds = new Set();
+
+// ── Fase 1: modo agente (WhatsApp → OpenCode) ──
+// "agente" prende el modo en un chat; "normal" lo apaga. En modo agente el
+// texto va a colaAgente, que la consume el relay (agente-relay.js) corriendo
+// en la PC de Santiago: lo pasa a OpenCode y devuelve la respuesta por acá.
+let sockGlobal = null;            // copia del sock activo, para las rutas /agente/*
+const modoAgente = {};            // jid → true cuando el chat está en modo agente
+let colaAgente = [];              // {id, jid, texto, ts, estado, intentos}
+const COLA_ARCHIVO = path.join(__dirname, 'cola_agente.json');
+try { if (fs.existsSync(COLA_ARCHIVO)) colaAgente = JSON.parse(fs.readFileSync(COLA_ARCHIVO, 'utf8')) || []; } catch {}
+function guardarCola() { try { fs.writeFileSync(COLA_ARCHIVO, JSON.stringify(colaAgente)); } catch {} }
+const AGENTE_TOKEN = process.env.AGENTE_TOKEN || '';
+function agenteTokenOk(req, url) {
+  if (!AGENTE_TOKEN) return false;
+  try { if (new URL(url, 'http://localhost').searchParams.get('token') === AGENTE_TOKEN) return true; } catch {}
+  return req.headers['x-agente-token'] === AGENTE_TOKEN;
+}
 let reconnectAttempts = 0;
 // Capa C (presence): timer del watchdog que reafirma "offline" cada 10 min.
 // Va a nivel módulo para poder limpiarlo en cada reconexión y no acumularlos.
@@ -1099,6 +1217,8 @@ async function iniciarBot() {
     logger: pino({ level: 'debug' }),
   });
 
+  sockGlobal = sock; // lo usan las rutas /agente/* del servidor HTTP
+
   console.log('[NOTIF] parche Baileys #2553 activo (presence normalizado)');
 
   // ── Workaround Baileys #2553 — notificaciones del celular ────────────────
@@ -1269,6 +1389,32 @@ async function iniciarBot() {
       const avisoInactivo = '🛑 Bot desactivado. Para prenderlo de nuevo: "hola bot".';
       await sock.sendMessage(jid, { text: gpt?.respuesta ? `${avisoInactivo}\n\n${gpt.respuesta}` : avisoInactivo });
       return;
+    }
+
+    // ── Fase 1: modo agente — "agente" prende, "normal" apaga ──
+    // En modo agente el texto NO pasa por interpretarGPT: va a la cola y lo
+    // responde OpenCode vía relay. Las fotos siguen yendo al flujo de facturas.
+    if (activo && !msg.message?.imageMessage && texto) {
+      if (!modoAgente[jid] && (lower === 'agente' || lower === 'modo agente')) {
+        modoAgente[jid] = true;
+        await sock.sendMessage(jid, { text: '🧠 Modo agente ACTIVADO. Ya hablás con tu asistente: preguntas, vencimientos, sistema, el negocio, lo que se te ocurra. Para volver al bot de facturas: "normal".' });
+        return;
+      }
+      if (modoAgente[jid] && (lower === 'normal' || lower === 'bot normal')) {
+        modoAgente[jid] = false;
+        await sock.sendMessage(jid, { text: '🤖 Modo normal. Volviste al bot de facturas (opciones 1-7).' });
+        return;
+      }
+      if (modoAgente[jid]) {
+        colaAgente.push({
+          id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+          jid, texto, ts: Date.now(), estado: 'pendiente', intentos: 0
+        });
+        guardarCola();
+        console.log(`[AGENTE] cola → ${jid.split('@')[0]}: ${texto.slice(0, 60)}`);
+        try { await sock.sendMessage(jid, { react: { text: '🧠', key: msg.key } }); } catch {}
+        return;
+      }
     }
 
     // Re-activate options for any natural request when datos exist but pendiente is off
