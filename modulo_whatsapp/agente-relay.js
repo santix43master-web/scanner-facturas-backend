@@ -20,7 +20,7 @@ const os = require('os');
 const BOT_URL = (process.env.BOT_URL || 'https://whatsapp-facturas-bot.onrender.com').replace(/\/+$/, '');
 const CLI = process.env.OPENCODE_CLI || 'C:\\Users\\Santiago\\AppData\\Local\\Programs\\@opencode-aidesktop\\resources\\opencode-cli.exe';
 const MODELO = process.env.AGENTE_MODEL || 'openai/gpt-6-luna-healthcare';
-const INTERVALO = Number(process.env.AGENTE_INTERVALO || 3000);
+const INTERVALO = Number(process.env.AGENTE_INTERVALO || 1000); // 1 s: responde más rápido
 const SESIONES_ARCHIVO = path.join(__dirname, 'agente-sesiones.json');
 const TOKEN_ARCHIVO = path.join(__dirname, 'agente-token.txt');
 // OpenCode corre desde la RAÍZ del workspace: ahí está .opencode/skills
