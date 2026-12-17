@@ -27,6 +27,10 @@ const TOKEN_ARCHIVO = path.join(__dirname, 'agente-token.txt');
 // que al detectarlo desde modulo_whatsapp colgaba el arranque del run.
 const RAIZ = process.env.AGENTE_CWD || 'C:\\Users\\Santiago\\Desktop\\Todo de Santiago';
 const TIMEOUT_MS = Number(process.env.AGENTE_TIMEOUT || 240000); // 4 min máximo
+// Carpeta de capturas: el agente guarda acá lo que "ve" de la pantalla y el
+// relay manda las imágenes nuevas por WhatsApp junto a la respuesta de texto.
+const CAPTURAS = path.join(RAIZ, 'capturas');
+try { fs.mkdirSync(CAPTURAS, { recursive: true }); } catch {}
 
 // Token: env o archivo local
 let TOKEN = process.env.AGENTE_TOKEN || '';
@@ -99,6 +103,16 @@ function extraerTexto(ndjson) {
 }
 
 let ocupado = false;
+
+function listarCapturas() {
+  try {
+    return fs.readdirSync(CAPTURAS)
+      .filter(f => /\.(png|jpe?g)$/i.test(f))
+      .map(f => ({ f, t: fs.statSync(path.join(CAPTURAS, f)).mtimeMs }))
+      .sort((a, b) => a.t - b.t);
+  } catch { return []; }
+}
+
 async function tick() {
   if (ocupado) return; // no se pisan dos tandas
   ocupado = true;
@@ -108,8 +122,19 @@ async function tick() {
       const de = (m.jid || '').split('@')[0];
       console.log(`[${new Date().toLocaleTimeString()}] 📩 ${de}: ${String(m.texto).slice(0, 70)}`);
       try {
+        const antes = new Set(listarCapturas().map(x => x.f));
         const respuesta = await correrAgente(m.jid, m.texto);
-        await pedir('POST', '/agente/responder', { id: m.id, texto: respuesta });
+        // ¿El agente guardó capturas mientras trabajaba? Las mandamos también.
+        const payload = { id: m.id, texto: respuesta };
+        const nuevas = listarCapturas().filter(x => !antes.has(x.f)).slice(-3);
+        if (nuevas.length) {
+          payload.imagenes = nuevas.map(x => ({
+            nombre: x.f,
+            data: fs.readFileSync(path.join(CAPTURAS, x.f)).toString('base64')
+          }));
+          console.log(`  📷 ${nuevas.length} captura(s): ${nuevas.map(x => x.f).join(', ')}`);
+        }
+        await pedir('POST', '/agente/responder', payload);
         console.log(`[${new Date().toLocaleTimeString()}] ✅ respondido a ${de}`);
       } catch (e) {
         console.error(`[${new Date().toLocaleTimeString()}] ❌ ${m.id}: ${e.message}`);

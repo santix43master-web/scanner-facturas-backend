@@ -347,13 +347,27 @@ h1{color:#1a237e;margin-bottom:8px}
       req.on('data', c => body += c);
       req.on('end', async () => {
         try {
-          const { id, texto } = JSON.parse(body);
+          const { id, texto, imagenes } = JSON.parse(body);
           const i = colaAgente.findIndex(c => c.id === id);
           const item = i >= 0 ? colaAgente.splice(i, 1)[0] : null;
           guardarCola();
-          if (item && texto) {
+          if (item && (texto || (Array.isArray(imagenes) && imagenes.length))) {
             if (!sockGlobal) throw new Error('bot no conectado a WhatsApp');
-            await sockGlobal.sendMessage(item.jid, { text: String(texto).slice(0, 4000) });
+            const imgs = Array.isArray(imagenes) ? imagenes.slice(0, 3) : [];
+            if (!imgs.length) {
+              await sockGlobal.sendMessage(item.jid, { text: String(texto).slice(0, 4000) });
+            } else {
+              // Capturas primero; el texto va como caption en la última (o como
+              // mensaje aparte si es largo, para no cortarlo en 900 caracteres)
+              for (let k = 0; k < imgs.length; k++) {
+                const opt = { image: Buffer.from(imgs[k].data, 'base64') };
+                if (k === imgs.length - 1 && texto && String(texto).length <= 900) opt.caption = String(texto);
+                await sockGlobal.sendMessage(item.jid, opt);
+              }
+              if (texto && String(texto).length > 900) {
+                await sockGlobal.sendMessage(item.jid, { text: String(texto).slice(0, 4000) });
+              }
+            }
           }
           res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
           res.end(JSON.stringify({ ok: true }));
