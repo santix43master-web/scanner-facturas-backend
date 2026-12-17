@@ -27,7 +27,7 @@ const TOKEN_ARCHIVO = path.join(__dirname, 'agente-token.txt');
 // (el skill minimarket-lf) y se evita el opencode.json de app-facturas,
 // que al detectarlo desde modulo_whatsapp colgaba el arranque del run.
 const RAIZ = process.env.AGENTE_CWD || 'C:\\Users\\Santiago\\Desktop\\Todo de Santiago';
-const TIMEOUT_MS = Number(process.env.AGENTE_TIMEOUT || 240000); // 4 min máximo
+const TIMEOUT_MS = Number(process.env.AGENTE_TIMEOUT || 300000); // 5 min máximo
 // Carpeta de capturas: el agente guarda acá lo que "ve" de la pantalla y el
 // relay manda las imágenes nuevas por WhatsApp junto a la respuesta de texto.
 const CAPTURAS = path.join(RAIZ, 'capturas');
@@ -78,6 +78,7 @@ function correrAgente(m) {
     // opencode-cli espera EOF en stdin y se colga antes de arrancar (nunca
     // creaba la sesión). stdout/stderr sí se capturan para parsear la respuesta.
     const hijo = spawn(CLI, args, { windowsHide: true, cwd: RAIZ, stdio: ['ignore', 'pipe', 'pipe'] });
+    hijoActual = hijo;
     let salida = '', err = '';
     hijo.stdout.on('data', d => salida += d);
     hijo.stderr.on('data', d => err += d);
@@ -87,9 +88,10 @@ function correrAgente(m) {
       try { hijo.kill(); } catch {}
       rechazar(new Error('timeout: OpenCode no respondió en ' + Math.round(TIMEOUT_MS / 60000) + ' min'));
     }, TIMEOUT_MS);
-    hijo.on('error', e => { clearTimeout(reloj); rechazar(e); });
+    hijo.on('error', e => { clearTimeout(reloj); if (hijoActual === hijo) hijoActual = null; rechazar(e); });
     hijo.on('close', codigo => {
       clearTimeout(reloj);
+      if (hijoActual === hijo) hijoActual = null;
       if (tmp) { try { fs.unlinkSync(tmp); } catch {} }
       if (codigo !== 0) return rechazar(new Error((err || salida).slice(0, 400) || ('salida con código ' + codigo)));
       try { resolver(extraerTexto(salida)); } catch (e) { rechazar(e); }
@@ -114,6 +116,14 @@ function extraerTexto(ndjson) {
 }
 
 let ocupado = false;
+// Interrupción: si llega un mensaje mientras el agente trabaja en otro, se
+// frena la tarea en curso (avisando en el chat) y el nuevo se atiende ya.
+// Con la memoria de la sesión, si después pide "continuá" retoma lo anterior.
+let hijoActual = null;   // proceso opencode-cli en curso (para poder frenarlo)
+let enCurso = null;      // mensaje que se está procesando ahora
+let colaLocal = [];      // mensajes detectados mientras trabajábamos
+let interrumpido = false;
+let notaInterrupcionOk = false; // ¿el aviso "frené" llegó a WhatsApp?
 
 function listarCapturas() {
   try {
@@ -146,9 +156,18 @@ async function tick() {
   try {
     limpiarCapturas();
     const { mensajes } = await pedir('GET', '/agente/pendientes');
-    for (const m of mensajes) {
+    // Lo detectado mientras trabajábamos va primero: el mensaje que
+    // interrumpió una tarea no espera detrás de nada.
+    let cola = colaLocal.splice(0).concat(mensajes);
+    for (;;) {
+      if (colaLocal.length) cola = colaLocal.splice(0).concat(cola);
+      const m = cola.shift();
+      if (!m) break;
       const de = (m.jid || '').split('@')[0];
       console.log(`[${new Date().toLocaleTimeString()}] 📩 ${de}: ${String(m.texto).slice(0, 70)}`);
+      enCurso = m;
+      interrumpido = false;
+      notaInterrupcionOk = false;
       try {
         const antes = new Set(listarCapturas().map(x => x.f));
         const respuesta = await correrAgente(m);
@@ -172,9 +191,15 @@ async function tick() {
         }
         console.log(`[${new Date().toLocaleTimeString()}] ✅ respondido a ${de}`);
       } catch (e) {
-        console.error(`[${new Date().toLocaleTimeString()}] ❌ ${m.id}: ${e.message}`);
-        try { await pedir('POST', '/agente/fallo', { id: m.id, motivo: String(e.message).slice(0, 300) }); } catch (e2) { console.error('  no se pudo avisar el fallo:', e2.message); }
+        if (interrumpido && notaInterrupcionOk) {
+          // Ya le avisamos "frené" y el mensaje nuevo manda: sin reintento.
+          console.log(`  ✋ ${m.id} frenado a pedido (atendiendo lo nuevo)`);
+        } else {
+          console.error(`[${new Date().toLocaleTimeString()}] ❌ ${m.id}: ${e.message}`);
+          try { await pedir('POST', '/agente/fallo', { id: m.id, motivo: String(e.message).slice(0, 300) }); } catch (e2) { console.error('  no se pudo avisar el fallo:', e2.message); }
+        }
       }
+      enCurso = null;
     }
   } catch (e) {
     console.error(`[${new Date().toLocaleTimeString()}] ⚠️ poll: ${e.message}`);
@@ -183,8 +208,37 @@ async function tick() {
   }
 }
 
+// Mientras el agente trabaja en una tarea, este vigilante le pregunta al bot
+// cada pocos segundos si hay mensajes nuevos. Si los hay: frena la tarea en
+// curso (avisando en el chat) y los atiende de inmediato — así "escucha" a
+// Santiago aunque esté ocupado.
+async function vigilar() {
+  if (!ocupado) return; // libre → lo atiende el tick normal
+  let nuevos = [];
+  try { ({ mensajes: nuevos } = await pedir('GET', '/agente/pendientes')); } catch { return; }
+  if (!nuevos.length) return;
+  if (hijoActual && enCurso && !interrumpido) {
+    interrumpido = true;
+    console.log(`[${new Date().toLocaleTimeString()}] ✋ interrumpo "${String(enCurso.texto).slice(0, 50)}" por mensaje nuevo`);
+    try {
+      await pedir('POST', '/agente/responder', {
+        id: enCurso.id,
+        texto: '✋ Frené lo que estaba haciendo por tu mensaje nuevo — ya atiendo esto. Si querés que retome lo anterior, decime "continuá".',
+      });
+      notaInterrupcionOk = true;
+    } catch (e) { console.error('  no se pudo avisar la interrupción:', e.message); }
+    try { hijoActual.kill(); } catch {}
+  }
+  for (const m of nuevos) {
+    console.log(`[${new Date().toLocaleTimeString()}] 📩 ${(m.jid || '').split('@')[0]}: ${String(m.texto).slice(0, 70)} (esperó la tarea anterior)`);
+    colaLocal.push(m);
+  }
+}
+
 console.log(`🤖 Relay agente → ${BOT_URL}`);
 console.log(`🧠 Modelo: ${MODELO}`);
 console.log(`⏱️  Cada ${INTERVALO} ms — dejá esta ventana abierta.`);
+console.log(`✋ Interrupción activa: si mandás algo mientras trabaja, frena lo anterior y te atiende.`);
 tick();
 setInterval(tick, INTERVALO);
+setInterval(vigilar, INTERVALO);
