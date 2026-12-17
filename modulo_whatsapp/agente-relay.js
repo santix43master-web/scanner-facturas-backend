@@ -124,10 +124,27 @@ function listarCapturas() {
   } catch { return []; }
 }
 
+// El espacio no se llena: las capturas se borran apenas llegan a WhatsApp
+// (el historial vive en el chat) y las que queden sueltas —por un fallo o un
+// reinicio— se limpian solas pasados 10 minutos.
+function limpiarCapturas() {
+  const MAX = 10 * 60 * 1000; // 10 minutos
+  try {
+    for (const f of fs.readdirSync(CAPTURAS)) {
+      if (!/\.(png|jpe?g)$/i.test(f)) continue;
+      const ruta = path.join(CAPTURAS, f);
+      try {
+        if (Date.now() - fs.statSync(ruta).mtimeMs > MAX) fs.unlinkSync(ruta);
+      } catch { /* si otro proceso la tiene abierta, se intenta en el próximo tick */ }
+    }
+  } catch { /* carpeta sin existe */ }
+}
+
 async function tick() {
   if (ocupado) return; // no se pisan dos tandas
   ocupado = true;
   try {
+    limpiarCapturas();
     const { mensajes } = await pedir('GET', '/agente/pendientes');
     for (const m of mensajes) {
       const de = (m.jid || '').split('@')[0];
@@ -149,6 +166,10 @@ async function tick() {
         // está bien: manda solo la imagen (lo que pide con "solo la foto").
         if (!respuesta && !payload.imagenes) throw new Error('OpenCode no devolvió texto ni foto');
         await pedir('POST', '/agente/responder', payload);
+        // Ya están en WhatsApp → borrarlas del disco al toque.
+        for (const x of nuevas) {
+          try { fs.unlinkSync(path.join(CAPTURAS, x.f)); } catch { /* la limpia limpiarCapturas */ }
+        }
         console.log(`[${new Date().toLocaleTimeString()}] ✅ respondido a ${de}`);
       } catch (e) {
         console.error(`[${new Date().toLocaleTimeString()}] ❌ ${m.id}: ${e.message}`);
