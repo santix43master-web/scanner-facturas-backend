@@ -22,6 +22,11 @@ const MODELO = process.env.AGENTE_MODEL || 'anthropic/claude-sonnet-5-5';
 const INTERVALO = Number(process.env.AGENTE_INTERVALO || 3000);
 const SESIONES_ARCHIVO = path.join(__dirname, 'agente-sesiones.json');
 const TOKEN_ARCHIVO = path.join(__dirname, 'agente-token.txt');
+// OpenCode corre desde la RAÍZ del workspace: ahí está .opencode/skills
+// (el skill minimarket-lf) y se evita el opencode.json de app-facturas,
+// que al detectarlo desde modulo_whatsapp colgaba el arranque del run.
+const RAIZ = process.env.AGENTE_CWD || 'C:\\Users\\Santiago\\Desktop\\Todo de Santiago';
+const TIMEOUT_MS = Number(process.env.AGENTE_TIMEOUT || 240000); // 4 min máximo
 
 // Token: env o archivo local
 let TOKEN = process.env.AGENTE_TOKEN || '';
@@ -55,12 +60,22 @@ function correrAgente(jid, texto) {
     }
     const args = ['run', '--session', sesiones[jid], '--format', 'json', '--auto',
       '--model', MODELO, '--title', 'WSP ' + jid.split('@')[0], texto];
-    const hijo = spawn(CLI, args, { windowsHide: true });
+    // stdio: stdin='ignore' es CLAVE — con la tubería abierta por defecto,
+    // opencode-cli espera EOF en stdin y se colga antes de arrancar (nunca
+    // creaba la sesión). stdout/stderr sí se capturan para parsear la respuesta.
+    const hijo = spawn(CLI, args, { windowsHide: true, cwd: RAIZ, stdio: ['ignore', 'pipe', 'pipe'] });
     let salida = '', err = '';
     hijo.stdout.on('data', d => salida += d);
     hijo.stderr.on('data', d => err += d);
-    hijo.on('error', e => rechazar(e));
+    // Seguro anti-colgada: si OpenCode no responde en TIMEOUT_MS, se mata el
+    // proceso y el mensaje vuelve a la cola para reintentar (o se avisa fallo).
+    const reloj = setTimeout(() => {
+      try { hijo.kill(); } catch {}
+      rechazar(new Error('timeout: OpenCode no respondió en ' + Math.round(TIMEOUT_MS / 60000) + ' min'));
+    }, TIMEOUT_MS);
+    hijo.on('error', e => { clearTimeout(reloj); rechazar(e); });
     hijo.on('close', codigo => {
+      clearTimeout(reloj);
       if (codigo !== 0) return rechazar(new Error((err || salida).slice(0, 400) || ('salida con código ' + codigo)));
       try { resolver(extraerTexto(salida)); } catch (e) { rechazar(e); }
     });
