@@ -19,7 +19,7 @@ const os = require('os');
 
 const BOT_URL = (process.env.BOT_URL || 'https://whatsapp-facturas-bot.onrender.com').replace(/\/+$/, '');
 const CLI = process.env.OPENCODE_CLI || 'C:\\Users\\Santiago\\AppData\\Local\\Programs\\@opencode-aidesktop\\resources\\opencode-cli.exe';
-const MODELO = process.env.AGENTE_MODEL || 'anthropic/claude-sonnet-5-5';
+const MODELO = process.env.AGENTE_MODEL || 'openai/gpt-6-luna-healthcare';
 const INTERVALO = Number(process.env.AGENTE_INTERVALO || 3000);
 const SESIONES_ARCHIVO = path.join(__dirname, 'agente-sesiones.json');
 const TOKEN_ARCHIVO = path.join(__dirname, 'agente-token.txt');
@@ -109,7 +109,7 @@ function extraerTexto(ndjson) {
     if (o.type === 'text' && o.part && typeof o.part.text === 'string') partes.push(o.part.text);
   }
   const texto = partes.join('').trim();
-  if (!texto) throw new Error('OpenCode no devolvió texto');
+  // '' es válido: pasa cuando pide "solo la foto" — tick() decide qué mandar
   return texto;
 }
 
@@ -145,6 +145,9 @@ async function tick() {
           }));
           console.log(`  📷 ${nuevas.length} captura(s): ${nuevas.map(x => x.f).join(', ')}`);
         }
+        // Sin texto Y sin foto = algo falló → reintenta. Con foto y sin texto
+        // está bien: manda solo la imagen (lo que pide con "solo la foto").
+        if (!respuesta && !payload.imagenes) throw new Error('OpenCode no devolvió texto ni foto');
         await pedir('POST', '/agente/responder', payload);
         console.log(`[${new Date().toLocaleTimeString()}] ✅ respondido a ${de}`);
       } catch (e) {
