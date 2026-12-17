@@ -297,7 +297,7 @@ def extraer_datos_factura(imagenes_b64: list[str]) -> dict:
     )
 
     try:
-        message = client.messages.create(
+        with client.messages.stream(
             model=MODELO,
             max_tokens=24000,
             system=[
@@ -313,7 +313,8 @@ def extraer_datos_factura(imagenes_b64: list[str]) -> dict:
                     "content": [*image_content, {"type": "text", "text": user_text}],
                 }
             ],
-        )
+        ) as stream:
+            message = stream.get_final_message()
 
         content = ""
         for block in message.content:
