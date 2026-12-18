@@ -62,9 +62,13 @@ async function pedir(metodo, ruta, datos) {
 // fresca — así el contexto no crece sin límite (era la mayor parte del
 // gasto: cada tarea releía TODO el historial acumulado). Lo permanente
 // (enseñanzas, procedimientos) vive en el skill, no acá.
-function sesionDelDia(jid) {
+function fechaHoy() {
   const f = new Date();
-  const hoy = `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
+  return `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
+}
+
+function sesionDelDia(jid) {
+  const hoy = fechaHoy();
   let s = sesiones[jid];
   if (typeof s === 'string') s = { sid: s, dia: hoy }; // formato viejo: conserva la de hoy
   if (!s || !s.sid || s.dia !== hoy) {
@@ -86,7 +90,9 @@ function correrAgente(m) {
       tmp = path.join(os.tmpdir(), 'agente-' + m.id + '.jpg');
       try { fs.writeFileSync(tmp, Buffer.from(m.imagen, 'base64')); args.push('--file', tmp); } catch { tmp = null; }
     }
-    args.push(texto);
+    // Cabecera con chat y fecha: el agente la usa para saber qué archivo de
+    // memorias/<número>.md leer/escribir y para fechar sus notas.
+    args.push(`[Chat WhatsApp: ${jid.split('@')[0]} | ${fechaHoy()}]\n${texto}`);
     // stdio: stdin='ignore' es CLAVE — con la tubería abierta por defecto,
     // opencode-cli espera EOF en stdin y se colga antes de arrancar (nunca
     // creaba la sesión). stdout/stderr sí se capturan para parsear la respuesta.
@@ -229,6 +235,12 @@ async function vigilar() {
   if (!ocupado) return; // libre → lo atiende el tick normal
   let nuevos = [];
   try { ({ mensajes: nuevos } = await pedir('GET', '/agente/pendientes')); } catch { return; }
+  // El bot re-encola a los 3 minutos todo lo que quedó procesando (la tarea
+  // en curso o una esperando en la cola). Eso NO es un mensaje nuevo: sin
+  // este filtro la tarea se interrumpía a sí misma a los 3 min y mandaba un
+  // "frené" confuso por el mismo mensaje.
+  const enCola = new Set(colaLocal.map(x => x.id));
+  nuevos = nuevos.filter(m => (!enCurso || m.id !== enCurso.id) && !enCola.has(m.id));
   if (!nuevos.length) return;
   if (hijoActual && enCurso && !interrumpido) {
     interrumpido = true;
