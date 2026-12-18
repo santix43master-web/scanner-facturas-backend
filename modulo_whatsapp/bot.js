@@ -1264,6 +1264,27 @@ async function iniciarBot() {
   }
   await cargarAuthRemoto();
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+  // ── Fix grupos invisibles (sender keys) ────────────────────────────────────
+  // La memoria 'sender-key-memory' puede quedar vieja: dice que todos los
+  // miembros ya tienen la clave del bot cuando ya no es así (la clave cambió
+  // tras reinicios de sesión), y Baileys se saltea el reparto → "0 devices" →
+  // el mensaje al grupo lo recibe nadie puede descifrar (invisible).
+  // Se limpia SOLO esta memoria al arrancar para forzar el re-reparto en el
+  // próximo mensaje al grupo. No toca sesiones, credenciales ni conversaciones.
+  try {
+    let clavesLimpiadas = 0;
+    for await (const gid of state.keys.listIds('sender-key-memory')) {
+      await state.keys.set({ 'sender-key-memory': { [gid]: null } });
+      clavesLimpiadas++;
+    }
+    if (clavesLimpiadas) {
+      console.log(`🧹 Memoria de sender keys de ${clavesLimpiadas} grupo(s) limpiada → se vuelve a repartir la clave`);
+    }
+  } catch (e) {
+    console.log('No se pudo limpiar sender-key-memory:', e.message);
+  }
+
   const sock = makeWASocket({
     auth: state,
     version: await resolverVersionWA(),
