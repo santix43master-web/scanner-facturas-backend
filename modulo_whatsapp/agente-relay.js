@@ -58,14 +58,27 @@ async function pedir(metodo, ruta, datos) {
 
 // Corre OpenCode con el mensaje (y la foto adjunta si la hay) y devuelve la
 // respuesta final
+// Sesión del chat: memoria por día natural. Cada día la conversación arranca
+// fresca — así el contexto no crece sin límite (era la mayor parte del
+// gasto: cada tarea releía TODO el historial acumulado). Lo permanente
+// (enseñanzas, procedimientos) vive en el skill, no acá.
+function sesionDelDia(jid) {
+  const f = new Date();
+  const hoy = `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
+  let s = sesiones[jid];
+  if (typeof s === 'string') s = { sid: s, dia: hoy }; // formato viejo: conserva la de hoy
+  if (!s || !s.sid || s.dia !== hoy) {
+    s = { sid: 'seswsp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), dia: hoy };
+    console.log(`  🧠 memoria fresca del día para ${(jid || '').split('@')[0]}`);
+  }
+  if (sesiones[jid] !== s) { sesiones[jid] = s; guardarSesiones(); }
+  return s.sid;
+}
+
 function correrAgente(m) {
   const { jid, texto } = m;
   return new Promise((resolver, rechazar) => {
-    if (!sesiones[jid]) {
-      sesiones[jid] = 'seswsp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-      guardarSesiones();
-    }
-    const args = ['run', '--session', sesiones[jid], '--format', 'json', '--auto',
+    const args = ['run', '--session', sesionDelDia(jid), '--format', 'json', '--auto',
       '--model', MODELO, '--title', 'WSP ' + jid.split('@')[0]];
     // Foto: se escribe a un archivo temporal y se adjunta con --file
     let tmp = null;
