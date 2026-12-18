@@ -596,8 +596,9 @@ async function analizarFotoBarato(buffer) {
 }
 
 // Chequeo barato para el modo agente: ¿la foto es factura? (gpt-4o-mini,
-// fracción de centavo). Si lo es, recién ahí se paga la extracción con Opus;
-// si no —o falla el chequeo— la foto sigue su camino normal sin costo extra.
+// fracción de centavo). Si lo es, el bot avisa para escanear en modo normal
+// (ahí corre Opus con el menú 1-7); si no —o falla el chequeo— la foto va
+// al agente como siempre.
 async function esFacturaBarato(buffer) {
   if (!openai) return false;
   try {
@@ -1520,44 +1521,36 @@ async function iniciarBot() {
       }
     }
 
-    // Foto en modo agente: un chequeo barato decide si es factura. Si lo es,
-    // Opus la extrae y el agente recibe la extracción (+ la foto) para
-    // razonar con ella; si no lo es —o falla— va solo la foto, como siempre.
-    // En modo normal no cambia nada: la foto se analiza barato y el escaneo
-    // completo (Opus) solo corre si pide "escaneá".
+    // Foto en modo agente: un chequeo barato detecta si es factura. Si lo es,
+    // NO se extrae acá — se avisa para escanear en modo normal (ahí corre Opus
+    // con el menú 1-7). Si no es factura, va al agente como siempre. En modo
+    // normal no cambia nada: foto → "escaneá" → Opus.
     if (activo && modoAgente[jid] && msg.message?.imageMessage) {
       try {
         const buffer = await descargarImagen(msg);
+        // Se guarda también para "escaneá": si cambia a modo normal después,
+        // la foto ya está — no hace falta mandarla de nuevo.
+        ultimasFotos.set(jid, buffer);
+
+        if (await esFacturaBarato(buffer)) {
+          console.log(`[AGENTE] foto de ${jid.split('@')[0]}: es factura → aviso para modo normal`);
+          try { await sock.sendMessage(jid, { react: { text: '📄', key: msg.key } }); } catch {}
+          await sock.sendMessage(jid, {
+            text: '📄 Parece una factura — para escanearla, mandá *normal* (volvés al bot de facturas) y después *escaneá*. La foto ya la tengo guardada, no hace falta mandarla de nuevo.'
+          });
+          return;
+        }
+
         const idFoto = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
         fs.mkdirSync(path.join(__dirname, 'adjuntos'), { recursive: true });
         const archivo = path.join('adjuntos', `${idFoto}.jpg`);
         fs.writeFileSync(path.join(__dirname, archivo), buffer);
-
-        let textoFoto = caption || '📷 Te mando una foto.';
-        let extrajo = false;
-        if (await esFacturaBarato(buffer)) {
-          try {
-            await sock.sendMessage(jid, { react: { text: '🔬', key: msg.key } });
-            const datos = await procesarFactura(buffer, usuarios[jid]?.sucursal);
-            if (datos && !datos.error) {
-              textoFoto += `\n\n📊 Extracción automática (Opus 5.5):\n${JSON.stringify(datos, null, 2)}`;
-              extrajo = true;
-            } else {
-              console.log(`[AGENTE] extracción Opus falló: ${datos?.error || 'sin datos'}`);
-              textoFoto += `\n\n⚠️ La extracción automática falló: ${datos?.error || 'error desconocido'}. Te mando solo la foto.`;
-            }
-          } catch (e) {
-            console.log(`[AGENTE] extracción Opus error: ${e.message}`);
-            textoFoto += `\n\n⚠️ La extracción automática falló: ${e.message}. Te mando solo la foto.`;
-          }
-        }
-
         colaAgente.push({
-          id: idFoto, jid, texto: textoFoto,
+          id: idFoto, jid, texto: caption || '📷 Te mando una foto.',
           ts: Date.now(), estado: 'pendiente', intentos: 0, archivo
         });
         guardarCola();
-        console.log(`[AGENTE] cola foto → ${jid.split('@')[0]} (${buffer.length} bytes${extrajo ? ' + extracción Opus' : ''})`);
+        console.log(`[AGENTE] cola foto → ${jid.split('@')[0]} (${buffer.length} bytes)`);
         try { await sock.sendMessage(jid, { react: { text: '🧠', key: msg.key } }); } catch {}
       } catch (e) {
         console.log('[AGENTE] error guardando foto:', e.message);
