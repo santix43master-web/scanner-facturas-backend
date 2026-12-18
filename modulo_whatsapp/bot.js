@@ -521,13 +521,20 @@ Reglas:
   messages.push({ role: 'user', content: mensaje });
 
   try {
-    const r = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
+    // Primero gpt-6-luna (~35% más barato que gpt-4o-mini); si la clave de
+    // OpenAI no lo tiene disponible, se cae al de siempre sin romper nada.
+    const params = {
       messages,
       response_format: { type: 'json_object' },
       temperature: 0.5,
       max_tokens: 200,
-    });
+    };
+    let r;
+    try {
+      r = await openai.chat.completions.create({ model: 'gpt-6-luna-healthcare', ...params });
+    } catch {
+      r = await openai.chat.completions.create({ model: 'gpt-4o-mini', ...params });
+    }
     const res = JSON.parse(r.choices[0].message.content);
 
     if (jid && res?.respuesta) {
