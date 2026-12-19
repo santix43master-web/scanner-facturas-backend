@@ -85,6 +85,10 @@ def status():
         "postgresql": "Conectado" if os.environ.get("DATABASE_URL") else "No configurado",
     }
 
+# Factura de 2 páginas = letra chica y más códigos: va con Opus (más
+# preciso en dígitos). 1 sola foto = modelo barato del env ANTHROPIC_MODEL.
+MODELO_DOS_PAGINAS = os.environ.get("ANTHROPIC_MODEL_2PAG", "claude-opus-5-5")
+
 @app.post("/procesar")
 async def procesar(factura: List[UploadFile] = File(...), sucursal: str = Form(None)):
     try:
@@ -93,7 +97,16 @@ async def procesar(factura: List[UploadFile] = File(...), sucursal: str = Form(N
             img_bytes = await f.read()
             b64 = base64.b64encode(img_bytes).decode("utf-8")
             imagenes_b64.append(b64)
-        resultado = interpretacion.extraer_datos_factura(imagenes_b64)
+
+        # Se parchea el MODELO de interpretacion.py en runtime SIN tocar ese
+        # archivo: si son 2+ páginas, corre con Opus; después se restaura.
+        modelo_previo = interpretacion.MODELO
+        if len(imagenes_b64) > 1:
+            interpretacion.MODELO = MODELO_DOS_PAGINAS
+        try:
+            resultado = interpretacion.extraer_datos_factura(imagenes_b64)
+        finally:
+            interpretacion.MODELO = modelo_previo
 
         if "items" in resultado and isinstance(resultado["items"], list):
             for item in resultado["items"]:
