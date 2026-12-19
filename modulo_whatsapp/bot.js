@@ -438,9 +438,13 @@ h1{color:#1a237e;margin-bottom:8px}
 server.listen(PORT, () => console.log(`✅ HTTP server on port ${PORT}`));
 
 const usuarios = {};
-// Última foto recibida por usuario (modo normal): se escanea directo al
-// llegar; queda guardada por si quiere re-escanear con "escaneá".
-const ultimasFotos = new Map();
+// Modo normal con facturas de 2 páginas: las fotos que lleguen en una ventana
+// de 10 seg se escanean JUNTAS (una sola extracción). fotosPendientes = lote
+// en curso; ultimasFotos = último lote escaneado (para re-escanear con
+// "escaneá").
+const fotosPendientes = new Map();   // jid → [Buffer]
+const timersFotos = new Map();       // jid → Timeout (ventana de 10 seg)
+const ultimasFotos = new Map();      // jid → [Buffer]
 const sentIds = new Set();
 
 // ── Fase 1: modo agente (WhatsApp → OpenCode) ──
@@ -560,10 +564,12 @@ async function descargarImagen(msg) {
   return Buffer.concat(chunks);
 }
 
-async function procesarFactura(buffer, sucursal) {
+async function procesarFactura(buffers, sucursal) {
   const FormData = require('form-data');
   const form = new FormData();
-  form.append('factura', buffer, { filename: 'factura.jpg', contentType: 'image/jpeg' });
+  // Una o varias páginas de UNA factura: /procesar las recibe todas junto.
+  const lote = Array.isArray(buffers) ? buffers : [buffers];
+  lote.forEach((b, i) => form.append('factura', b, { filename: `pagina_${i + 1}.jpg`, contentType: 'image/jpeg' }));
   if (sucursal) form.append('sucursal', sucursal);
   const res = await fetch(`${BACKEND_URL}/procesar`, {
     method: 'POST',
@@ -1534,15 +1540,16 @@ async function iniciarBot() {
     // Escaneo completo con Anthropic: extrae, guarda en facturasDB y responde
     // con el resultado + menú. Lo usan la foto en modo normal (directo) y
     // "escaneá" (re-escaneo de la última foto).
-    async function correrEscaneo(buf) {
-      await sock.sendMessage(jid, { text: 'Escaneando, dame un segundo...' });
+    async function correrEscaneo(bufs) {
+      const cant = Array.isArray(bufs) ? bufs.length : 1;
+      await sock.sendMessage(jid, { text: cant > 1 ? `Escaneando las ${cant} páginas, dame un segundo...` : 'Escaneando, dame un segundo...' });
       try {
-        const datos = await procesarFactura(buf, usuarios[jid]?.sucursal);
+        const datos = await procesarFactura(bufs, usuarios[jid]?.sucursal);
 
         // Si no salió factura (foto que no lo es, borrosa, o falló la API):
         // en vez de mostrar datos vacíos, avisamos y decimos qué se ve.
         if (!datos || datos.error || (!datos.numeroFactura && !datos.totalGeneral)) {
-          const breve = await analizarFotoBarato(buf);
+          const breve = await analizarFotoBarato(Array.isArray(bufs) ? bufs[0] : bufs);
           const motivo = datos?.error ? `Algo salio mal: ${datos.error}` : 'No pude leer esto como factura.';
           await sock.sendMessage(jid, { text: `${motivo}${breve ? `\n\nLo que se ve: ${breve}` : ''}` });
           return;
@@ -1567,26 +1574,48 @@ async function iniciarBot() {
     }
 
     // ── Re-escaneo bajo demanda ──
-    // La foto en modo normal ya se escanea sola al llegar; "escaneá" sirve
-    // para re-escanear la última foto (o si el primer intento falló).
+    // Las fotos en modo normal ya se escanean solas (ventana de 10 seg);
+    // "escaneá" sirve para escanear YA el lote pendiente o re-escanear el
+    // último (o si el primer intento falló).
     if (texto && /escane/i.test(texto)) {
-      const buf = ultimasFotos.get(jid);
-      if (!buf) {
+      if (timersFotos.has(jid)) { clearTimeout(timersFotos.get(jid)); timersFotos.delete(jid); }
+      let bufs = fotosPendientes.get(jid);
+      if (bufs && bufs.length) { fotosPendientes.delete(jid); ultimasFotos.set(jid, bufs); }
+      else bufs = ultimasFotos.get(jid);
+      if (!bufs || !bufs.length) {
         await sock.sendMessage(jid, { text: 'Mandame primero la foto que querés escanear.' });
         return;
       }
-      await correrEscaneo(buf);
+      await correrEscaneo(bufs);
       return;
     }
 
     // Modo normal: la foto se escanea DIRECTO con Anthropic — mandarla acá
-    // ya es la intención de escanear ("por algo la mando en modo normal"),
-    // sin descripción previa ni pedir "escaneá".
+    // ya es la intención de escanear ("por algo la mando en modo normal").
+    // Si la factura es de 2 páginas: lo que llegue en 10 seg se escanea
+    // JUNTO (una sola extracción); si no llega más, se escanea sola.
     if (msg.message?.imageMessage) {
       try {
         const buffer = await descargarImagen(msg);
-        ultimasFotos.set(jid, buffer); // queda por si quiere re-escanear con "escaneá"
-        await correrEscaneo(buffer);
+        try { await sock.sendMessage(jid, { react: { text: '📷', key: msg.key } }); } catch {}
+
+        let lote = fotosPendientes.get(jid);
+        if (!lote) {
+          lote = [];
+          fotosPendientes.set(jid, lote);
+          await sock.sendMessage(jid, { text: '📷 Foto recibida — si la factura tiene otra página, mandala ahora.' });
+        }
+        lote.push(buffer);
+
+        if (timersFotos.has(jid)) clearTimeout(timersFotos.get(jid));
+        timersFotos.set(jid, setTimeout(() => {
+          timersFotos.delete(jid);
+          const bufs = fotosPendientes.get(jid) || [];
+          fotosPendientes.delete(jid);
+          if (!bufs.length) return;
+          ultimasFotos.set(jid, bufs);
+          correrEscaneo(bufs).catch((e) => console.log('[escaneo] error timer:', e.message));
+        }, 10000));
       } catch (e) {
         await sock.sendMessage(jid, { text: `Upa, algo salio mal: ${e.message}` });
       }
