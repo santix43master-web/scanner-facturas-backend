@@ -595,30 +595,6 @@ async function analizarFotoBarato(buffer) {
   } catch { return null; }
 }
 
-// Chequeo barato para el modo agente: ¿la foto es factura? (gpt-4o-mini,
-// fracción de centavo). Si lo es, el bot avisa para escanear en modo normal
-// (ahí corre Opus con el menú 1-7); si no —o falla el chequeo— la foto va
-// al agente como siempre.
-async function esFacturaBarato(buffer) {
-  if (!openai) return false;
-  try {
-    const r = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: '¿Esta foto es una factura, boleta o ticket de compra? Respondé únicamente SÍ o NO.' },
-          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${buffer.toString('base64')}` } },
-        ],
-      }],
-      max_tokens: 4,
-      temperature: 0,
-    });
-    const t = (r.choices[0].message.content || '').toUpperCase();
-    return t.includes('SÍ') || t.includes('SI');
-  } catch { return false; }
-}
-
 function formatearResultado(datos) {
   if (datos.error) return `Error: ${datos.error}`;
   let texto = `Listo, acá están los datos de la factura:\n\n`;
@@ -1521,26 +1497,12 @@ async function iniciarBot() {
       }
     }
 
-    // Foto en modo agente: un chequeo barato detecta si es factura. Si lo es,
-    // NO se extrae acá — se avisa para escanear en modo normal (ahí corre Opus
-    // con el menú 1-7). Si no es factura, va al agente como siempre. En modo
-    // normal no cambia nada: foto → "escaneá" → Opus.
+    // Foto en modo agente: NO va a la extracción de facturas (Opus) — va al
+    // agente con la imagen adjunta. En modo normal la foto se analiza barato
+    // y se guarda: el escaneo completo (Opus) solo corre si pide "escaneá".
     if (activo && modoAgente[jid] && msg.message?.imageMessage) {
       try {
         const buffer = await descargarImagen(msg);
-        // Se guarda también para "escaneá": si cambia a modo normal después,
-        // la foto ya está — no hace falta mandarla de nuevo.
-        ultimasFotos.set(jid, buffer);
-
-        if (await esFacturaBarato(buffer)) {
-          console.log(`[AGENTE] foto de ${jid.split('@')[0]}: es factura → aviso para modo normal`);
-          try { await sock.sendMessage(jid, { react: { text: '📄', key: msg.key } }); } catch {}
-          await sock.sendMessage(jid, {
-            text: '📄 Parece una factura — para escanearla, mandá *normal* (volvés al bot de facturas) y después *escaneá*. La foto ya la tengo guardada, no hace falta mandarla de nuevo.'
-          });
-          return;
-        }
-
         const idFoto = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
         fs.mkdirSync(path.join(__dirname, 'adjuntos'), { recursive: true });
         const archivo = path.join('adjuntos', `${idFoto}.jpg`);
