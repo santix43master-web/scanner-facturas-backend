@@ -438,8 +438,8 @@ h1{color:#1a237e;margin-bottom:8px}
 server.listen(PORT, () => console.log(`✅ HTTP server on port ${PORT}`));
 
 const usuarios = {};
-// Última foto recibida por usuario (modo normal): se guarda para el
-// escaneo bajo demanda — el Opus solo corre cuando piden "escaneá".
+// Última foto recibida por usuario (modo normal): se escanea directo al
+// llegar; queda guardada por si quiere re-escanear con "escaneá".
 const ultimasFotos = new Map();
 const sentIds = new Set();
 
@@ -1497,9 +1497,9 @@ async function iniciarBot() {
       }
     }
 
-    // Foto en modo agente: NO va a la extracción de facturas (Opus) — va al
-    // agente con la imagen adjunta. En modo normal la foto se analiza barato
-    // y se guarda: el escaneo completo (Opus) solo corre si pide "escaneá".
+    // Foto en modo agente: NO va a la extracción de facturas — va al
+    // agente con la imagen adjunta. En modo normal la foto se escanea
+    // directo con Anthropic.
     if (activo && modoAgente[jid] && msg.message?.imageMessage) {
       try {
         const buffer = await descargarImagen(msg);
@@ -1531,57 +1531,62 @@ async function iniciarBot() {
 
     if (!activo) return;
 
-    // ── Escaneo bajo demanda ──
-    // La foto llegó y se analizó barato; el Opus + facturasDB + opciones
-    // solo corre cuando lo pide explícitamente ("escaneá").
-    if (texto && /escane/i.test(texto)) {
-      const buf = ultimasFotos.get(jid);
-      if (!buf) {
-        await sock.sendMessage(jid, { text: 'Mandame primero la foto que querés escanear.' });
-        return;
-      }
+    // Escaneo completo con Anthropic: extrae, guarda en facturasDB y responde
+    // con el resultado + menú. Lo usan la foto en modo normal (directo) y
+    // "escaneá" (re-escaneo de la última foto).
+    async function correrEscaneo(buf) {
       await sock.sendMessage(jid, { text: 'Escaneando, dame un segundo...' });
       try {
         const datos = await procesarFactura(buf, usuarios[jid]?.sucursal);
 
-        if (datos && !datos.error) {
-          const dbSuc = (usuarios[jid]?.sucursal || 'General').replace(' ', '_');
-          if (!facturasDB[dbSuc]) facturasDB[dbSuc] = {};
-          const v = (datos.nombreVendedor || 'Desconocido').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 40);
-          const n = (datos.numeroFactura || 'SIN_NUM').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20);
-          const ts = Date.now();
-          const fname = `${v}_${n}_${ts}.json`;
-          datos._usuario = jid.split('@')[0].replace(/[^0-9]/g, '');
-          facturasDB[dbSuc][fname] = datos;
-          guardarFacturasDB();
-          cacheSuc = dbSuc;
-        }
-
-        if (!datos || datos.error) {
-          await sock.sendMessage(jid, { text: `Algo salio mal: ${datos?.error || 'no se pudieron extraer datos'}` });
+        // Si no salió factura (foto que no lo es, borrosa, o falló la API):
+        // en vez de mostrar datos vacíos, avisamos y decimos qué se ve.
+        if (!datos || datos.error || (!datos.numeroFactura && !datos.totalGeneral)) {
+          const breve = await analizarFotoBarato(buf);
+          const motivo = datos?.error ? `Algo salio mal: ${datos.error}` : 'No pude leer esto como factura.';
+          await sock.sendMessage(jid, { text: `${motivo}${breve ? `\n\nLo que se ve: ${breve}` : ''}` });
           return;
         }
+
+        const dbSuc = (usuarios[jid]?.sucursal || 'General').replace(' ', '_');
+        if (!facturasDB[dbSuc]) facturasDB[dbSuc] = {};
+        const v = (datos.nombreVendedor || 'Desconocido').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 40);
+        const n = (datos.numeroFactura || 'SIN_NUM').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20);
+        const ts = Date.now();
+        const fname = `${v}_${n}_${ts}.json`;
+        datos._usuario = jid.split('@')[0].replace(/[^0-9]/g, '');
+        facturasDB[dbSuc][fname] = datos;
+        guardarFacturasDB();
+        cacheSuc = dbSuc;
 
         usuarios[jid] = { ...usuarios[jid], datos, pendiente: true };
         await sock.sendMessage(jid, { text: formatearResultado(datos) });
       } catch (e) {
         await sock.sendMessage(jid, { text: `Upa, algo salio mal: ${e.message}` });
       }
+    }
+
+    // ── Re-escaneo bajo demanda ──
+    // La foto en modo normal ya se escanea sola al llegar; "escaneá" sirve
+    // para re-escanear la última foto (o si el primer intento falló).
+    if (texto && /escane/i.test(texto)) {
+      const buf = ultimasFotos.get(jid);
+      if (!buf) {
+        await sock.sendMessage(jid, { text: 'Mandame primero la foto que querés escanear.' });
+        return;
+      }
+      await correrEscaneo(buf);
       return;
     }
 
+    // Modo normal: la foto se escanea DIRECTO con Anthropic — mandarla acá
+    // ya es la intención de escanear ("por algo la mando en modo normal"),
+    // sin descripción previa ni pedir "escaneá".
     if (msg.message?.imageMessage) {
-      await sock.sendMessage(jid, { text: 'Dale, dejame ver...' });
-
       try {
         const buffer = await descargarImagen(msg);
-        // Escaneo bajo demanda: guardamos la foto y solo analizamos barato.
-        // El escaneo completo (Opus + sistema) corre si después pide "escaneá".
-        ultimasFotos.set(jid, buffer);
-        const breve = await analizarFotoBarato(buffer);
-        await sock.sendMessage(jid, {
-          text: `${breve || 'Foto guardada.'}\n\n💡 Cuando quieras el escaneo completo con búsqueda en el sistema, decime *escaneá*.`,
-        });
+        ultimasFotos.set(jid, buffer); // queda por si quiere re-escanear con "escaneá"
+        await correrEscaneo(buffer);
       } catch (e) {
         await sock.sendMessage(jid, { text: `Upa, algo salio mal: ${e.message}` });
       }
